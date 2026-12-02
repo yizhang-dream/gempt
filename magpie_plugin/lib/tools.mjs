@@ -1352,7 +1352,7 @@ export function createExecutionTools({
           if (!priorSession && !session.codex_thread_id) {
             try { rmSync(sessionPath(resolvedSessionsDir, sessionId), { force: true }); } catch { /* Best effort. */ }
           }
-          if (err instanceof TurnInterrupted || err?.remoteTurnUnconfirmed) throw err;
+          if (err instanceof TurnInterrupted || err?.remoteTurnUnconfirmed || err?.details?.code?.startsWith('CODEX_')) throw err;
           const msg = String(err?.message || err);
           const hint = buildEscalationSuggestion({
             mode: 'exec',

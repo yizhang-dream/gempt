@@ -665,8 +665,9 @@ test('Antigravity installer replaces a legacy target and stages a runnable Node-
   const macOptions = { platform: 'darwin', home: macHome, systemDirs: [] };
   assert.equal(resolveNodeExecutable({ execPath: join(f.root, 'magpie-bun'), env: { PATH: '' }, ...macOptions }), join(nvmNew, 'node'));
   const { findCodexCli } = await import('../magpie_plugin/lib/app-server-manager.mjs');
-  writeFileSync(join(nvmNew, 'codex'), '#!/bin/sh\n', { mode: 0o755 });
-  assert.equal(findCodexCli('', { PATH: '' }, macOptions), join(nvmNew, 'codex'));
+  writeFileSync(join(nvmNew, 'codex'), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 1.0"; else echo "--listen --ws-auth --ws-token-file"; fi\n', { mode: 0o755 });
+  // This synthetic macOS candidate is an executable POSIX shell script.
+  if (process.platform !== 'win32') assert.equal(findCodexCli('', { PATH: '' }, macOptions), join(nvmNew, 'codex'));
   const installed = await installAgy({ target, binDir, env });
   assert.equal(installed.installed, true);
   assert.ok(!existsSync(legacyLock));

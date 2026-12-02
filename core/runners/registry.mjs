@@ -103,7 +103,7 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
         runner,
         not_installed: true,
         install_hint: runner.installHint,
-        error: `Execution CLI '${runner.label}' (${target}) is not installed. Install with: ${runner.installHint}`,
+        error: info.error || `Execution CLI '${runner.label}' (${target}) is not installed. Install with: ${runner.installHint}`,
       };
     }
     return {

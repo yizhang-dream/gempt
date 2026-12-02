@@ -49,7 +49,11 @@ function makeMockCli(dir, name, jsBody) {
 
 function makeFakeBin(dir, name) {
   const file = join(dir, process.platform === 'win32' ? `${name}.cmd` : name);
-  writeFileSync(file, process.platform === 'win32' ? '@echo off\r\necho ok\r\n' : '#!/bin/sh\necho ok\n', 'utf8');
+  const help = name === 'codex' ? '--listen --ws-auth --ws-token-file' : 'ok';
+  const script = process.platform === 'win32'
+    ? '@echo off\r\nif "%~1"=="--version" (echo codex-cli 1.0) else (echo ' + help + ')\r\n'
+    : '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 1.0"; else echo "' + help + '"; fi\n';
+  writeFileSync(file, script, 'utf8');
   if (process.platform !== 'win32') chmodSync(file, 0o755);
   return file;
 }

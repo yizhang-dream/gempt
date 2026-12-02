@@ -208,6 +208,7 @@ export async function startServer({
         pid: process.pid,
         port: p,
         token: IPC_TOKEN,
+        config_path: resolveConfigPath(configPath),
       }) + '\n', { mode: 0o600 });
       publishedIpcPath = ipc;
       if (!exitHookRegistered) {
@@ -334,12 +335,27 @@ export async function startServer({
         }, undefined, false);
       }
 
-      if (pathname === '/api/internal/dispatch' || pathname === '/api/internal/cache-key') {
+      if (['/api/internal/dispatch', '/api/internal/cache-key', '/api/internal/restart_server', '/api/internal/quarantine', '/api/internal/admit'].includes(pathname)) {
         if (req.method !== 'POST') return send(req, res, 405, { error: 'method not allowed' }, undefined, false);
         const remote = String(req.socket?.remoteAddress || '');
         const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
         if (!isLoopback || !ipcOK(req)) {
           return send(req, res, 401, { error: 'unauthorized: valid loopback x-gempt-ipc-token required' }, undefined, false);
+        }
+        if (pathname === '/api/internal/admit') {
+          if (!appServer) return send(req, res, 503, { ok: false, unmanaged: true }, undefined, false);
+          const body = await readJsonBody(req);
+          const status = await appServer.ensureRunning({ admittingRun: body?.run_id, probe: false });
+          const ok = status.running && !status.draining;
+          return send(req, res, ok ? 200 : status.draining ? 409 : 503,
+            { ok, error: status.error || (status.draining ? 'Codex service draining for upgrade.' : null), diagnostic: status.diagnostic }, undefined, false);
+        }
+        if (pathname === '/api/internal/restart_server' || pathname === '/api/internal/quarantine') {
+          if (!appServer) return send(req, res, 503, { ok: false, unmanaged: true }, undefined, false);
+          const body = await readJsonBody(req) || {};
+          const result = pathname.endsWith('/restart_server') ? await appServer.restart({ force: body.force === true })
+            : await appServer.quarantine(body.instance_id, body.message);
+          return send(req, res, result.status, result, undefined, false);
         }
         if (pathname === '/api/internal/cache-key') {
           threadCacheKeys.register(await readJsonBody(req) || {});

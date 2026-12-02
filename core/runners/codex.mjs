@@ -2,7 +2,7 @@ import { pidAlive } from '../../magpie_plugin/lib/app-server-process.mjs';
 import {
   connectAppServer, readAppServerState, readServerTurn, terminalTurn, TERMINAL_INTERRUPT_ERR, textInput, UNAVAILABLE,
 } from '../../magpie_plugin/lib/app-server-client.mjs';
-import { findExecutable } from './detect.mjs';
+import { detectCodexBinary } from './codex-binary.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id || r.native_session_id;
 const turnOf = (r) => r.turn_id || r.progress?.turn_id;
@@ -116,20 +116,14 @@ export const codexRunner = {
 
   detect(cfg = {}, env = process.env, opts = {}) {
     const configured = String(cfg?.execution?.cli_paths?.codex || cfg?.codex?.cli_path || '').trim();
-    const resolvedPath = findExecutable({
-      configuredPath: configured,
-      envVars: this.envVars,
-      binaryNames: this.binaryNames,
-      env,
-      ...opts,
-    });
-    const autoDetectedPath = configured
-      ? findExecutable({ envVars: this.envVars, binaryNames: this.binaryNames, env, ...opts })
-      : resolvedPath;
+    const detection = detectCodexBinary(configured, env, opts);
+    const resolvedPath = detection.cli;
+    const autoDetectedPath = configured ? detectCodexBinary('', env, opts).cli : resolvedPath;
     return {
       id: this.id,
       label: this.label,
       available: Boolean(resolvedPath),
+      ...(detection.error ? { error: detection.error } : {}),
       path: resolvedPath,
       configured_path: configured,
       auto_detected_path: autoDetectedPath,

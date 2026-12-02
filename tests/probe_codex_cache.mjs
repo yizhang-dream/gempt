@@ -1,6 +1,6 @@
 // Run explicitly with an installed Codex CLI. All model traffic goes to the loopback fixture.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,12 @@ test('installed Codex streams solo, independent swarm workers and two native for
   const configPath = join(root, 'config.json');
   const sessionsDir = join(root, 'sessions');
   const env = { ...process.env, CODEX_HOME: join(root, 'codex'), GEMPT_APP_SERVER_STATE: join(root, 'state.json') };
+  delete env.GEMPT_CODEX_HOME;
+  delete env.GEMPT_CODEX_HOME_MODE;
+  env.CODEX_SQLITE_HOME = env.CODEX_HOME;
   mkdirSync(env.CODEX_HOME);
+  const sentinels = { 'config.toml': 'broken = [', 'auth.json': 'fake desktop credentials', 'state_5.sqlite': 'desktop database' };
+  for (const [file, value] of Object.entries(sentinels)) writeFileSync(join(env.CODEX_HOME, file), value);
   mkdirSync(sessionsDir);
   const calls = [];
   let upgrades = 0;
@@ -80,4 +85,7 @@ test('installed Codex streams solo, independent swarm workers and two native for
     assert.equal(c.auth, 'Bearer loopback-test');
   }
   assert.equal(upgrades, 0);
+  assert.equal(JSON.parse(readFileSync(env.GEMPT_APP_SERVER_STATE)).codex_home, join(root, 'codex-home'));
+  assert.deepEqual(readdirSync(env.CODEX_HOME).sort(), Object.keys(sentinels).sort());
+  for (const [file, value] of Object.entries(sentinels)) assert.equal(readFileSync(join(env.CODEX_HOME, file), 'utf8'), value);
 });

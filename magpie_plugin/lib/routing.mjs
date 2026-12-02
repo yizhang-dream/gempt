@@ -227,7 +227,7 @@ export function buildEscalationSuggestion({
   const needsHelp = Boolean(
     timedOut || errorMessage || (mode === 'exec' && (verificationStatus === 'failed' || verificationStatus === 'unverified')),
   );
-  if (!needsHelp) return '';
+  if (!needsHelp || /CODEX_(?:CONFIG_SCHEMA_MISMATCH|CONFIG_LOAD_FAILED|WINDOWS_SANDBOX_ACL_LOCKED)/.test(String(errorMessage))) return '';
 
   if (errorMessage && TRANSPORT_ERROR_RE.test(String(errorMessage))) {
     return (

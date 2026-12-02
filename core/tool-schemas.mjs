@@ -48,8 +48,9 @@ export const TOOLS = [
   tool('gpt_ctl',
     'Control runs (steer/interrupt/reply) or read a status snapshot. Open the native GemPT panel at sidecar://gempt/gempt_live/.',
     {
-      action: { type: 'string', enum: ['status', 'steer', 'interrupt', 'reply'], default: 'status',
+      action: { type: 'string', enum: ['status', 'steer', 'interrupt', 'reply', 'restart_server'], default: 'status',
         description: 'Control action (default: status).' },
+      force: { type: 'boolean', description: 'Restart the Codex service with active runs (restart_server only).' },
       run_id: { type: 'string', pattern: '^[0-9a-f]{32}$' },
       message: { type: 'string', description: 'Steering message (steer) or answer text (reply).' },
       call_id: { type: 'string', description: 'Pending ask_gemini call_id (reply only).' },

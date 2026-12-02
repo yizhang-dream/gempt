@@ -35,6 +35,11 @@ async function control(args, options) {
     throw new Error('gpt_ctl does not support wait_sec polling; use `gempt-wait <run_id>` via background run_command.');
   }
   const action = String(args.action || 'status').trim();
+  if (action === 'restart_server') {
+    const { controlResident } = await import('../magpie_plugin/lib/app-server-control.mjs');
+    const result = await controlResident(action, { force: args.force === true }, options.configPath);
+    return textResult(result, { isError: !result.ok });
+  }
   if (!['status', 'steer', 'interrupt', 'reply'].includes(action)) throw new Error(`Invalid action: ${action}`);
   const runId = typeof args.run_id === 'string' && args.run_id ? args.run_id : null;
   if (!runId && action !== 'status') throw new Error(`run_id is required for action='${action}'.`);

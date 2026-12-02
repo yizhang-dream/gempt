@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { installAgy } from '../core/agy-install.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
-import { CLI_CHOICES, GEMPT_VERSION } from '../core/config.mjs';
+import { CLI_CHOICES, GEMPT_VERSION, getExecutionConfig } from '../core/config.mjs';
 import { readHostContext } from '../core/host-context.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
 import { ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, pendingToolCalls,
@@ -31,7 +31,7 @@ const commands = {
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
-  version: {}, mcp: {}, discover: {}, status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
+  'restart-server': { force: flag }, version: {}, mcp: {}, discover: {}, status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
     'heartbeat-sec': string, 'stale-sec': string },
   init: { 'non-interactive': flag, failover: string, sandbox: string,
     'utility-model': string, 'dry-run': flag },
@@ -52,6 +52,7 @@ const usages = {
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
   mcp: '',
   discover: '',
+  'restart-server': '[--force]',
   init: '[--non-interactive] [--failover MODE] [--sandbox MODE] [--utility-model MODEL] [--dry-run]',
   tier: '[TIER]',
   sandbox: '[MODE]',
@@ -319,8 +320,14 @@ async function main([command, ...args]) {
       result = await readState({ configPath });
       break;
     }
+    case 'restart-server': {
+      const { controlResident } = await import('../magpie_plugin/lib/app-server-control.mjs');
+      result = await controlResident('restart_server', { force: values.force === true }, configPath);
+      print(result);
+      return result.ok ? 0 : 1;
+    }
     case 'discover': {
-      const [state, codex] = await Promise.all([readState({ configPath }), findCodexCli(config?.codex?.cli_path)]);
+      const [state, codex] = await Promise.all([readState({ configPath }), findCodexCli(getExecutionConfig(config).cli_paths.codex)]);
       const magpieCli = findMagpieCli(config?.magpie?.cli_path);
       result = { ...state, config: { path: configPath, exists: !!config },
         magpie: { ...state.magpie, cli_path: magpieCli }, codex: { found: Boolean(codex), path: codex || '' } };

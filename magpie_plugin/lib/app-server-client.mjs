@@ -1,3 +1,5 @@
+import { configFileSuffix } from './app-server-process.mjs';
+import { configDiagnostic } from './codex-diagnostics.mjs';
 import { scheduleTimeout } from '../../core/timeout.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -72,14 +74,19 @@ export const textInput = (text) => [{ type: 'text', text }];
 
 export function appServerStatePath(configPath, env = process.env) {
   const override = env.GEMPT_APP_SERVER_STATE?.trim();
-  return override ? resolve(expandUser(override)) : join(dirname(resolveConfigPath(configPath)), 'app-server.json');
+  if (override) return resolve(expandUser(override));
+  const config = resolveConfigPath(configPath);
+  return join(dirname(config), 'app-server' + configFileSuffix(config) + '.json');
 }
 
-export function readAppServerState(configPath, env) {
-  try {
-    const state = JSON.parse(readFileSync(appServerStatePath(configPath, env), 'utf8'));
-    if (state.status === 'running') return state;
-  } catch { /* Missing, unreadable or stopped. */ }
+export function readAppServerState(configPath, env, { newTurn = false } = {}) {
+  let state;
+  try { state = JSON.parse(readFileSync(appServerStatePath(configPath, env), 'utf8')); } catch { /* Missing state. */ }
+  if (state?.status === 'quarantine') {
+    throw Object.assign(new Error(state.error), state.diagnostic, { details: state.diagnostic, status: 503 });
+  }
+  if (newTurn && state?.draining) throw Object.assign(new Error('Codex service draining for upgrade.'), { status: 409 });
+  if (state?.status === 'running') return state;
   throw new Error(UNAVAILABLE);
 }
 
@@ -105,7 +112,12 @@ export async function connectAppServer(state, onEvent = () => {}, { timeoutMs = 
       }
       const request = pending.get(message.id);
       if (request) {
-        if (message.error) request.reject(Object.assign(new Error(message.error.message), { rpcError: true }));
+        if (message.error) {
+          const raw = new Error(message.error.message);
+          const diagnostic = ['initialize', 'thread/start', 'thread/resume', 'thread/fork'].includes(request.method)
+            && configDiagnostic(raw, state);
+          request.reject(Object.assign(diagnostic || raw, { rpcError: true }));
+        }
         else request.resolve(message.result);
       }
     } catch (err) {
@@ -122,7 +134,7 @@ export async function connectAppServer(state, onEvent = () => {}, { timeoutMs = 
     let cancelTimeout;
     try {
       return await new Promise((resolve, reject) => {
-        pending.set(requestId, { resolve, reject });
+        pending.set(requestId, { resolve, reject, method });
         cancelTimeout = scheduleTimeout(() => reject(new Error(`${method} timed out.`)), limit / 1000);
         send({ id: requestId, method, params });
       });
@@ -144,6 +156,7 @@ export async function connectAppServer(state, onEvent = () => {}, { timeoutMs = 
     send({ method: 'initialized' });
   } catch (err) {
     socket?.close();
+    if (err.details?.code) throw err;
     throw new Error(UNAVAILABLE, { cause: err });
   }
   return {

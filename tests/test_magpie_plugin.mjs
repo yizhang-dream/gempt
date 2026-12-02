@@ -28,6 +28,7 @@ import { TOOLS } from '../core/mcp-server.mjs';
 import { waitForRun } from '../core/runs.mjs';
 import { getRunLineage, upsertRunLineage } from '../core/swarm-bus.mjs';
 
+const codexFixture = fileURLToPath(new URL('./codex-cli-fixture.mjs', import.meta.url));
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -165,7 +166,7 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
   });
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
   const configPath = join(root, 'config.json');
-  writeFileSync(configPath, JSON.stringify({ codex: { cli_path: process.execPath },
+  writeFileSync(configPath, JSON.stringify({ codex: { cli_path: codexFixture },
     magpie: { base_url: 'http://127.0.0.1:' + gateway.address().port, api_key: 'upstream-test' } }));
   let bearer;
   const appChild = Object.assign(new EventEmitter(), { pid: process.pid, stderr: new EventEmitter() });
@@ -322,7 +323,7 @@ for (const active of [false, true]) {
       rmSync(dir, { recursive: true, force: true });
     });
     await new Promise((ready) => upstream.listen(0, '127.0.0.1', ready));
-    const configure = (key) => writeFileSync(configPath, JSON.stringify({ codex: { cli_path: process.execPath },
+    const configure = (key) => writeFileSync(configPath, JSON.stringify({ codex: { cli_path: codexFixture },
       magpie: { base_url: 'http://127.0.0.1:' + upstream.address().port, api_key: key } }));
     configure('initial-key');
     if (active) {
@@ -380,6 +381,7 @@ for (const active of [false, true]) {
     let probes = 0;
     page = await startServer({ ...opts, manageAppServer: true, appServerOptions: {
       env: { ...process.env, GEMPT_APP_SERVER_STATE: statePath }, healthIntervalMs: 0,
+      verifyProcess: async (pid, marker) => pid === before.pid && marker === before.process_marker,
       connect: async (target) => { assert.equal(target.instance_id, before.instance_id); probes++; return { close() {} }; },
       spawnProcess() { spawns++; throw new Error('unexpected replacement'); }, terminateProcess() {},
     } });
@@ -1578,7 +1580,7 @@ test('authenticated iframe routing settings persist while Codex app-server fails
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(configPath, JSON.stringify({
     magpie: { base_url: 'http://127.0.0.1:1' },
-    codex: { cli_path: process.execPath },
+    codex: { cli_path: codexFixture },
     routing_policy: { default_tier: 'sonnet', mcp_effort: 'xhigh', pairings: { hydrogen: 'codex/gpt-6.2-astra' } },
   }));
   const error = "ENOEXEC: unknown error, posix_spawn '/fixture/codex'";
@@ -2079,7 +2081,7 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
 
   const app = await startMockAppServer();
   const appState = join(dir, 'app-server-connection.json');
-  const env = { ...process.env, GEMPT_APP_SERVER_STATE: appState, CODEX_CLI_PATH: process.execPath };
+  const env = { ...process.env, GEMPT_APP_SERVER_STATE: appState, CODEX_CLI_PATH: codexFixture };
   writeFileSync(appState, JSON.stringify({ ws_url: app.url, status: 'running', auth_token: 'fixture-capability',
     auth_header: 'Authorization', gateway_url: magpie.url }));
 
@@ -2189,7 +2191,7 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
         codex: { default_sandbox: 'workspace-write' },
         // This fixture provides only a mock Codex server. Auto selection would
         // send unprefixed models to any opencode installed on the host.
-        execution: { default_cli: 'codex', cli_paths: { codex: process.execPath } },
+        execution: { default_cli: 'codex', cli_paths: { codex: codexFixture } },
         routing_policy: { default_tier: 'opus', failover_mode: 'subscription_only', auto_effort: true },
         tiers: {
           sonnet: { consult_model: 'codex/gpt-6.2-sol', exec_model: 'codex/gpt-6.2-sol', reasoning_effort: 'medium' },
@@ -2487,13 +2489,14 @@ test('shared app-server manager launches once, authenticates, restarts and serve
   const sessionsDir = join(dir, 'sessions');
   const statePath = join(dir, 'explicit-state.json');
   const gateway = await startMockMagpie();
-  writeFileSync(configPath, JSON.stringify({ codex: { cli_path: process.execPath },
+  writeFileSync(configPath, JSON.stringify({ codex: { cli_path: codexFixture },
     magpie: { base_url: gateway.url } }));
   const children = [];
   const env = { ...process.env, GEMPT_APP_SERVER_STATE: statePath,
     CODEX_SESSION_ID: 'desktop-test', CODEX_WINDOWS_REGISTERED_CORE: 'desktop-test' };
   const choices = { configPath, env, backoffMs: [20, 40], spawnProcess(bin, args, opts) {
     assert.equal(bin, process.execPath);
+    assert.equal(args.shift(), codexFixture);
     assert.deepEqual(args.slice(0, 2), ['app-server', '--listen']);
     assert.ok(args.includes('capability-token'));
     assert.ok(args.some((arg) => /^model_providers\.gempt_gateway\.base_url="http:\/\/127\.0\.0\.1:\d+\/v1\/codex-proxy"$/.test(arg)));
@@ -3084,8 +3087,8 @@ test('transport disconnects yield recovery hint and app-server self-heals on wed
   const configPath = join(dir, 'config.json');
   const sessionsDir = join(dir, 'sessions');
   mkdirSync(join(sessionsDir, 'runs'), { recursive: true });
-  const fakeCli = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex');
-  writeFileSync(fakeCli, 'fake');
+  const fakeCli = join(dir, 'codex.mjs');
+  writeFileSync(fakeCli, readFileSync(codexFixture));
   if (process.platform !== 'win32') chmodSync(fakeCli, 0o755);
   writeFileSync(configPath, JSON.stringify({
     magpie: { base_url: 'http://127.0.0.1:3425' },
@@ -3291,8 +3294,8 @@ test('app-server manager runs periodic health probes for Linux children and clos
   const sessionsDir = join(dir, 'sessions');
   const statePath = join(dir, 'app-server.json');
   mkdirSync(join(sessionsDir, 'runs'), { recursive: true });
-  const fakeCli = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex');
-  writeFileSync(fakeCli, 'fake');
+  const fakeCli = join(dir, 'codex.mjs');
+  writeFileSync(fakeCli, readFileSync(codexFixture));
   if (process.platform !== 'win32') chmodSync(fakeCli, 0o755);
   writeFileSync(configPath, JSON.stringify({
     magpie: { base_url: 'http://127.0.0.1:3425' },
@@ -3607,7 +3610,7 @@ test('advanced HTTP settings validate, protect credentials, probe drafts and res
     magpie: { base_url: ' ' + gatewayUrl + '/// ', api_key: secret, api_key_env: envName },
     routing_policy: { excluded_models: [' unused-provider  '] },
     utility: { model: 'external/custom-v1', reasoning_effort: '' },
-    codex: { cli_path: process.execPath, extra_args: ['--strict-config'] },
+    codex: { cli_path: codexFixture, extra_args: ['--strict-config'] },
     limits: { consult_timeout_sec: 15 },
     ui: { language: 'en' },
   };
@@ -3626,9 +3629,9 @@ test('advanced HTTP settings validate, protect credentials, probe drafts and res
     assert.deepEqual(data.excluded_models, ['unused-provider']);
     assert.equal(data.utility.model, saved.utility.model);
     assert.equal(data.utility.reasoning_effort, '');
-    assert.equal(data.codex_cli_path, process.execPath);
+    assert.equal(data.codex_cli_path, codexFixture);
     assert.equal(data.codex_cli_available, true);
-    assert.equal(data.codex_cli_resolved_path, process.execPath);
+    assert.equal(data.codex_cli_resolved_path, codexFixture);
     assert.deepEqual(data.codex_extra_args, ['--strict-config']);
     assert.equal(data.consult_timeout_sec, 15);
     assert.equal(data.ui.language, 'en');

@@ -110,8 +110,14 @@ export function findExecutable({
     ? getExecutableSearchDirs(env, { platform, home, systemDirs })
     : String(env.PATH || env.Path || '').split(delimiter).filter(Boolean);
 
-  const isCandidate = (path) => isExecutableFile(path, platform)
-    && (!validateCandidate || validateCandidate(resolve(path), { env, platform }));
+  const checked = new Set();
+  const isCandidate = (path) => {
+    if (!isExecutableFile(path, platform)) return false;
+    const candidate = resolve(path);
+    if (checked.has(candidate)) return false;
+    checked.add(candidate);
+    return !validateCandidate || validateCandidate(candidate, { env, platform });
+  };
   const explicitEntries = [configuredPath, ...envVars.map((key) => env[key])].filter(Boolean);
   for (const entry of explicitEntries) {
     const expanded = expandUserPath(entry, home);

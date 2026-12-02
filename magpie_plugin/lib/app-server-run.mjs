@@ -1,3 +1,5 @@
+import { controlResident } from './app-server-control.mjs';
+import { commandAclMonitor } from './codex-diagnostics.mjs';
 import { deadlineForTimeout, scheduleTimeout } from '../../core/timeout.mjs';
 import { getBoardMcpSpec, TurnInterrupted } from '../../core/runners/journal.mjs';
 import { cacheHitRatio, normalizeUsage } from '../../core/token-usage.mjs';
@@ -62,7 +64,18 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   record.native_session_id = null;
   record.execution_timeout_sec = timeoutSec || null;
   record.deadline = deadline;
-  const state = readAppServerState(configPath, env);
+  let state = readAppServerState(configPath, env);
+  if (state.managed_ipc) {
+    const admission = await controlResident('admit', { run_id: record.run_id }, configPath);
+    if (!admission.ok) {
+      if (admission.diagnostic) throw Object.assign(new Error(admission.error), admission.diagnostic, { details: admission.diagnostic });
+      throw Object.assign(new Error(admission.error), { status: admission.status });
+    }
+  }
+  state = readAppServerState(configPath, env, { newTurn: true });
+  const checkAcl = commandAclMonitor(state);
+  let aclError;
+  let aclInterrupt;
   if (state.gateway_url?.replace(/\/+$/, '') !== gatewayUrl) {
     throw new Error('共享 codex app-server 的 Magpie 网关与 GemPT 配置不一致。');
   }
@@ -121,6 +134,24 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       socketClient?.onFailure?.(done);
     });
   };
+  async function interruptAndConfirm(connection, params) {
+    if (!connection || connection.disconnected) return false;
+    try {
+      await connection.request('turn/interrupt', params);
+      if (!terminal) await waitForTerminal(interruptConfirmMs, connection);
+    } catch (error) {
+      const inactive = !connection.disconnected && error.rpcError && TERMINAL_INTERRUPT_ERR.test(error.message);
+      if (inactive) {
+        try {
+          const ended = await readServerTurn(connection, params.threadId, params.turnId);
+          if (terminalTurn(ended)) notifyTerminal(ended);
+        } catch { /* A missing snapshot does not confirm a terminal status. */ }
+      }
+      return Boolean(inactive);
+    }
+    return false;
+  }
+
   const save = (force = false) => {
     if (force || Date.now() - lastWrite >= 500) {
       lastWrite = Date.now();
@@ -269,6 +300,17 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       return;
     }
     if (!acceptTurn || !related || !sameTurn) return;
+    if (!terminal && !aclError && eventTurn && eventTurn === (progress.turn_id || observedTurnId)) {
+      if (method === 'item/commandExecution/outputDelta') {
+        aclError = checkAcl(params.itemId, params.delta, false, eventThread, eventTurn);
+      } else if (method === 'item/completed' && params.item?.type === 'commandExecution') {
+        aclError = checkAcl(params.item.id, params.item.aggregatedOutput, true, eventThread, eventTurn);
+      }
+      if (aclError) {
+        aclInterrupt = interruptAndConfirm(client, { threadId: eventThread, turnId: eventTurn });
+        fail(aclError);
+      }
+    }
     switch (method) {
       case 'turn/started':
         if (pausedAt === null) progress.phase = 'running';
@@ -359,7 +401,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         if (thread.model && thread.model !== model) throw new Error('Fork model mismatch.');
         record.fork_mode = 'native';
         prompt = nativeFork.prompt;
-      } catch {
+      } catch (err) {
+        if (err.details?.code) throw err;
         record.fork_mode = 'summary_fallback';
         thread = null;
       }
@@ -418,7 +461,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       identity(progress.thread_id, startedTurnId);
       return finishTurn(await completion);
     } catch (err) {
-      if (terminal || !client.disconnected || !progress.turn_id) throw err;
+      if (aclError || terminal || !client.disconnected || !progress.turn_id) throw err;
     }
 
     // A plugin reload may briefly unpublish the endpoint. Rejoin the original
@@ -448,7 +491,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         notifyTerminal(turn);
         return finishTurn(turn);
       } catch (err) {
-        if (terminal || (client && !client.disconnected && deadline !== null && Date.now() / 1000 >= deadline && pausedAt === null)) throw err;
+        if (aclError || err.details?.code || terminal || (client && !client.disconnected && deadline !== null && Date.now() / 1000 >= deadline && pausedAt === null)) throw err;
         recoveryError = err;
         client?.close();
       }
@@ -458,27 +501,29 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     clearInterval(poll);
     cancelTimeout?.();
     cancelTimeout = undefined;
+    if (err.code?.startsWith('CODEX_CONFIG_')) {
+      record.diagnostic = err.details;
+      save(true);
+      if (state.instance_id) await controlResident('quarantine', {
+        instance_id: state.instance_id, message: err.cause?.message || err.message,
+      }, configPath).catch(() => {});
+      throw err;
+    }
     const turnId = progress.turn_id ?? observedTurnId;
     // After acceptTurn, turn/start is the only outstanding RPC that can reject this try block.
     if (acceptTurn && err.rpcError && !turnId) throw err;
     let noActiveTurn = false;
-    if (!terminal && turnId && !err.transportLost) {
-      const params = { threadId: progress.thread_id, turnId };
-      const interrupt = async (connection) => {
-        try {
-          await connection.request('turn/interrupt', params);
-          if (!terminal) await waitForTerminal(interruptConfirmMs, connection);
-        } catch (error) {
-          noActiveTurn = !connection.disconnected && error.rpcError && TERMINAL_INTERRUPT_ERR.test(error.message);
-          if (noActiveTurn) {
-            try {
-              const ended = await readServerTurn(connection, params.threadId, params.turnId);
-              if (terminalTurn(ended)) notifyTerminal(ended);
-            } catch { /* The interrupt error still confirms inactivity. */ }
-          }
-        }
-      };
-      if (client && !client.disconnected) await interrupt(client);
+    if (aclInterrupt) await aclInterrupt;
+    else if (!terminal && turnId && !err.transportLost) {
+      noActiveTurn = await interruptAndConfirm(client, { threadId: progress.thread_id, turnId });
+    }
+    if (aclError) {
+      const confirmed = terminalTurn(terminal);
+      aclError.interrupt_confirmed = aclError.details.interrupt_confirmed = confirmed;
+      aclError.remoteTurnUnconfirmed = !confirmed;
+      record.diagnostic = aclError.details;
+      save(true);
+      throw aclError;
     }
     if (terminal?.status === 'completed') return finishTurn(terminal);
     if (acceptTurn && !terminal && !noActiveTurn) {

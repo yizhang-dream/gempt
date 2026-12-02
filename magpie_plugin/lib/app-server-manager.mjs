@@ -1,43 +1,21 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { homedir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readActiveRuns } from './activity.mjs';
 import { defaultGatewayFromEnv, resolveMagpieApiKey } from '../../core/magpie.mjs';
 import { appServerStatePath, connectAppServer } from './app-server-client.mjs';
-import { launchDetached, matchesAppServerProcess, pidAlive, terminateAppServer, waitForProcessExit } from './app-server-process.mjs';
+import { codexEnvironment, launchDetached, matchesAppServerProcess, pidAlive, terminateAppServer, waitForProcessExit } from './app-server-process.mjs';
 import { codexAppServerExtraArgs, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
-import { findExecutable, resolveExecutableInvocation } from '../../core/runners/detect.mjs';
+import { detectCodexBinary, resolveCodexInvocation } from '../../core/runners/codex-binary.mjs';
+import { configDiagnostic } from './codex-diagnostics.mjs';
 import { interruptRun as interruptCoreRun } from '../../core/runs.mjs';
 
-const STRIPPED_ENV = ['CODEX_WINDOWS_REGISTERED_CORE', 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY', 'CODEX_APP_TOOLS_PIPE_PATH',
-  'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TOOL_CALL_ID', 'GEMPT_APP_SERVER_GATEWAY_TOKEN'];
-
-export function findCodexCli(configuredPath = '', env = process.env, { platform = process.platform, home = homedir(), systemDirs } = {}) {
-  return findExecutable({
-    configuredPath,
-    envVars: ['CODEX_CLI_PATH', 'CODEX_BIN'],
-    binaryNames: ['codex'],
-    env,
-    platform,
-    home,
-    systemDirs,
-  });
-}
-
-export function resolveCodexInvocation(cli, env = process.env, platform = process.platform) {
-  return resolveExecutableInvocation(cli, {
-    env,
-    platform,
-    npmEntryRelative: join('node_modules', '@openai', 'codex', 'bin', 'codex.js'),
-  });
-}
-
-function invocation(cli, env) {
-  return resolveCodexInvocation(cli, env, process.platform);
+export { resolveCodexInvocation };
+export function findCodexCli(configuredPath = '', env = process.env, options = {}) {
+  return detectCodexBinary(configuredPath, env, options).cli;
 }
 
 function freePort(port) {
@@ -61,14 +39,15 @@ function atomicState(path, record) {
   }
 }
 
-function configFingerprint(url, key, cli, extraArgs) {
-  return createHash('sha256').update(`${url || ''}\0${key || ''}`).update(cli || extraArgs.length ? JSON.stringify([cli, extraArgs]) : '').digest('hex').slice(0, 16);
-}
-
 export function resolveProxyTarget(raw) {
   const url = String(raw?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
   const key = resolveMagpieApiKey({ magpie: { ...raw?.magpie, base_url: url } });
   return { url, key };
+}
+
+function quarantineMatches(record, identity) {
+  return record.codex_bin_path === identity.codex_bin_path && record.codex_bin_mtime_ms === identity.codex_bin_mtime_ms
+    && record.codex_home === identity.codex_home;
 }
 
 function instanceSignature(rec) {
@@ -84,7 +63,7 @@ export function createAppServerManager({
   proxyBaseUrl, proxyToken, onProxyTarget,
   spawnProcess = spawn, connect = connectAppServer, startupMs = 8000,
   backoffMs = [250, 500, 1000, 2000, 4000, 8000],
-  healthIntervalMs = 30_000,
+  healthIntervalMs = 30_000, quarantineMs = 60_000,
   restartTimeoutMs = Math.max(startupMs, 5000),
   verifyProcess = matchesAppServerProcess,
   terminateProcess = terminateAppServer,
@@ -94,12 +73,16 @@ export function createAppServerManager({
   const config = resolveConfigPath(configPath);
   const stateFile = appServerStatePath(config, env);
   const lockFile = `${stateFile}.lock`;
-  const tokenFile = `${stateFile}.${randomUUID()}.token`;
+  let tokenFile;
   const owner = `${process.pid} ${randomUUID()}`;
   let ownsLock = false;
   let child;
   let connection;
   let starting;
+  let checking;
+  let evicting;
+  let badState;
+  let restarting;
   let restart;
   let healthTimer;
   let stopped = false;
@@ -116,6 +99,8 @@ export function createAppServerManager({
   const terminate = (target) => {
     try { terminateProcess(target); } catch { /* Best effort. */ }
   };
+
+  const activeCodexRuns = () => readActiveRuns(sessionsDir).filter((run) => run.cli === 'codex' && run.state !== 'queued');
 
   function clearHealthTimer() {
     if (healthTimer) {
@@ -202,7 +187,7 @@ export function createAppServerManager({
   }
 
   function getStatus() {
-    const shared = connection || (!ownsLock && readJsonSafe(stateFile));
+    const shared = connection || badState || (!ownsLock && readJsonSafe(stateFile));
     const processAlive = Boolean(shared?.status === 'running' && alive(shared.pid));
     const sig = instanceSignature(shared);
     const localUnhealthy = probeHealthy === false && (!probeTargetSig || probeTargetSig === sig);
@@ -211,9 +196,11 @@ export function createAppServerManager({
     const running = healthy;
     const statusError = degraded
       ? ((localUnhealthy ? degradedReason : null) || shared?.error || error || 'Codex app-server unresponsive.')
-      : (running ? null : error);
+      : (running ? null : error || shared?.error || null);
     return {
       running,
+      ...(shared?.draining ? { draining: true } : {}),
+      ...(shared?.status === 'quarantine' ? { quarantine: true, diagnostic: shared.diagnostic } : {}),
       healthy,
       degraded,
       ws_url: processAlive ? shared.ws_url : null,
@@ -225,7 +212,7 @@ export function createAppServerManager({
 
   function retry() {
     if (stopped || restart) return;
-    const delay = backoffMs[Math.min(failures++, backoffMs.length - 1)] ?? 8000;
+    const delay = Math.max((badState?.retry_at || 0) - Date.now(), backoffMs[Math.min(failures++, backoffMs.length - 1)] ?? 8000);
     restart = setTimeout(() => {
       restart = undefined;
       void ensureRunning();
@@ -250,10 +237,14 @@ export function createAppServerManager({
     const { url, key } = resolveProxyTarget(raw);
     const cliPath = raw.execution?.cli_paths?.codex || raw.codex?.cli_path;
     const extraArgs = codexAppServerExtraArgs(raw.codex?.extra_args);
-    const hash = configFingerprint(proxyBaseUrl ? JSON.stringify([url, proxyBaseUrl, proxyToken]) : url,
-      key, cliPath, extraArgs);
+    const { childEnv, ...home } = codexEnvironment(config, env, raw.magpie?.api_key_env);
+    const binary = detectCodexBinary(cliPath, childEnv);
+    const identity = { codex_bin_path: binary.path, codex_bin_mtime_ms: binary.mtimeMs, codex_bin_size: binary.size,
+      codex_version: binary.version, ...home };
+    const proxy = Object.entries(childEnv).filter(([name]) => /^(?:http|https|all|no)_proxy$/i.test(name)).sort();
+    const hash = createHash('sha256').update(JSON.stringify([2, identity, extraArgs, url, key, proxyBaseUrl, proxyToken, proxy])).digest('hex');
     onProxyTarget?.({ url, key });
-    return { cliPath, url, key, extraArgs, hash };
+    return { binary, identity, childEnv, url, key, extraArgs, hash };
   }
 
   async function probeConnection(target, timeoutMs = 800) {
@@ -262,14 +253,16 @@ export function createAppServerManager({
       probe.close();
       lastProbeAt = Date.now();
       return true;
-    } catch {
+    } catch (err) {
+      const fatal = configDiagnostic(err, target);
+      if (fatal) throw fatal;
       lastProbeAt = Date.now();
       return false;
     }
   }
 
-  async function start() {
-    const { cliPath, url, key: gatewayKey, extraArgs, hash: cfgHash } = currentGatewayConfig();
+  async function start(admittingRun) {
+    const { binary, identity, childEnv, url, key: gatewayKey, extraArgs, hash: cfgHash } = currentGatewayConfig();
     gatewayUrl = url;
     if (!ownsLock && !claim()) {
       // Another plugin host owns the app-server, including during its restart.
@@ -277,17 +270,31 @@ export function createAppServerManager({
       return;
     }
     const stale = readJsonSafe(stateFile);
+    if (stale?.status === 'quarantine' && quarantineMatches(stale, identity) && Date.now() < stale.retry_at) {
+      badState = stale;
+      error = stale.error;
+      retry();
+      return;
+    }
+    if (stale?.status === 'quarantine') await retire(stale);
+    badState = null;
     if (stale?.status === 'running' && alive(stale.pid)) {
-      const configMatches = (!proxyBaseUrl && !stale.config_hash) || stale.config_hash === cfgHash;
-      const staleHealthy = await probeConnection(stale, 1500);
+      const verified = stale.process_marker && await verifyProcess(stale.pid, stale.process_marker);
+      const configMatches = verified && stale.config_hash === cfgHash;
+      let staleHealthy;
+      try { staleHealthy = verified && await probeConnection(stale, 1500); } catch (err) {
+        await evict(stale, err);
+        return;
+      }
       if (configMatches && staleHealthy) {
         connection = { ...stale, healthy: true, error: null };
         publishHealth(true, null);
         scheduleHealthCheck();
         return;
       }
-      if (readActiveRuns(sessionsDir).length) {
-        connection = stale;
+      if (activeCodexRuns().some((run) => run.run_id !== admittingRun)) {
+        connection = { ...stale, config_hash: verified ? stale.config_hash : null, draining: !configMatches };
+        atomicState(stateFile, connection);
         if (!staleHealthy) {
           publishHealth(false, 'Codex app-server unresponsive; waiting for active runs to finish before restarting.');
         } else {
@@ -296,34 +303,28 @@ export function createAppServerManager({
         scheduleHealthCheck();
         return;
       }
-      const verified = !stale.process_marker || await verifyProcess(stale.pid, stale.process_marker);
-      if (verified) {
-        terminate({ pid: stale.pid });
-        if (stale.pid !== process.pid && alive(stale.pid)) {
-          await waitForExit(stale.pid, { timeoutMs: 2000, forceKillAfterMs: 1200 });
-        }
-      }
+      await retire(stale);
       clearPublished('stopped');
     }
-    const cli = findCodexCli(cliPath, env);
+    const cli = binary.path;
     if (!cli) {
-      error = '未找到 Codex CLI，共享 app-server 未启动。gempt_ask 仍可使用。';
-      cleanup();
+      error = binary.error || '未找到 Codex CLI，共享 app-server 未启动。gempt_ask 仍可使用。';
+      await cleanup();
       return;
     }
     const maxBindAttempts = port === 0 ? 3 : 1;
     let lastStartupError;
+    let captureWindowsExit = false;
     for (let bindAttempt = 0; bindAttempt < maxBindAttempts; bindAttempt++) {
       const picked = await freePort(port);
       if (stopped) return;
       const wsUrl = `ws://127.0.0.1:${picked}`;
       const token = randomBytes(32).toString('base64url');
-      try { if (existsSync(tokenFile)) unlinkSync(tokenFile); } catch {}
+      const instanceId = randomUUID();
+      tokenFile = stateFile + '.' + instanceId + '.token';
       writeFileSync(tokenFile, token, { mode: 0o600, flag: 'wx' });
-      const childEnv = { ...env };
-      for (const key of Object.keys(childEnv)) if (STRIPPED_ENV.includes(key.toUpperCase())) delete childEnv[key];
-      childEnv.NO_PROXY = childEnv.no_proxy = '127.0.0.1,localhost,::1';
-      const launch = invocation(cli, env);
+      mkdirSync(identity.codex_home, { recursive: true, mode: 0o700 });
+      const launch = resolveCodexInvocation(cli, childEnv);
       const args = ['app-server', ...extraArgs, '--listen', wsUrl, '--ws-auth', 'capability-token', '--ws-token-file', tokenFile,
         '-c', 'model_providers.gempt_gateway.name="Magpie"',
         '-c', 'model_providers.gempt_gateway.base_url=' + JSON.stringify(proxyBaseUrl || gatewayUrl + '/v1'),
@@ -335,18 +336,50 @@ export function createAppServerManager({
         childEnv.GEMPT_APP_SERVER_GATEWAY_TOKEN = proxyToken || gatewayKey;
         args.push('-c', 'model_providers.gempt_gateway.env_key="GEMPT_APP_SERVER_GATEWAY_TOKEN"');
       }
-      const spawnOpts = { cwd: homedir(), env: childEnv, windowsHide: true, detached: true,
+      const spawnOpts = { cwd: identity.codex_home, env: childEnv, windowsHide: true, detached: true,
         stdio: ['ignore', 'ignore', 'pipe'], ...launch.options };
       const argv = launch.buildArgs(args);
-      const spawned = child = spawnProcess === spawn
-        ? await launchDetached(launch.command, argv, spawnOpts)
-        : spawnProcess(launch.command, argv, spawnOpts);
+      const launchProcess = spawnProcess === spawn && !captureWindowsExit ? launchDetached : spawnProcess;
+      const spawned = child = await launchProcess(launch.command, argv, spawnOpts);
       spawned.unref?.();
       startedAt = Date.now();
+
+      const next = {
+        ws_url: wsUrl,
+        auth_token: token,
+        auth_header: 'Authorization',
+        pid: spawned.pid,
+        port: picked,
+        gateway_url: gatewayUrl,
+        ...(proxyBaseUrl ? { proxy_port: Number(new URL(proxyBaseUrl).port) } : {}),
+        managed_ipc: Boolean(proxyBaseUrl),
+        ...identity,
+        config_hash: cfgHash,
+        process_marker: basename(tokenFile),
+        instance_id: instanceId,
+        started_at: new Date(startedAt).toISOString(),
+        healthy: true,
+        error: null,
+        status: 'running',
+      };
       let stderr = '';
       let startupError;
-      spawned.stderr?.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-2048); });
+      let configFailureTimer;
+      spawned.stderr?.on('data', (chunk) => {
+        stderr = (stderr + String(chunk)).slice(-8192);
+        for (const secret of [token, proxyToken, gatewayKey]) if (secret) stderr = stderr.replaceAll(secret, '[redacted]');
+        const fatal = configDiagnostic(stderr, next);
+        if (!fatal || child !== spawned) return;
+        clearTimeout(configFailureTimer);
+        if (fatal.code === 'CODEX_CONFIG_SCHEMA_MISMATCH') void evict(next, fatal);
+        else {
+          // The schema cause may arrive in the following stderr chunk.
+          configFailureTimer = setTimeout(() => { if (child === spawned) void evict(next, fatal); }, 50);
+          configFailureTimer.unref?.();
+        }
+      });
       const exit = (message) => {
+        clearTimeout(configFailureTimer);
         if (child !== spawned) return;
         child = undefined;
         clearHealthTimer();
@@ -357,34 +390,25 @@ export function createAppServerManager({
           if (secret) message = message.replaceAll(secret, '[redacted]');
         }
         startupError = error = message;
+        const fatal = configDiagnostic(message, next);
+        if (fatal) { void evict(next, fatal); return; }
         try { clearPublished('stopped'); } catch { connection = undefined; }
         retry();
       };
       spawned.once?.('error', (err) => exit(err.message));
       spawned.once?.('exit', (code, signal) => exit(`Codex app-server exited (${signal || code}): ${stderr.trim()}`));
 
-      const next = {
-        ws_url: wsUrl,
-        auth_token: token,
-        auth_header: 'Authorization',
-        pid: spawned.pid,
-        port: picked,
-        gateway_url: gatewayUrl,
-        ...(proxyBaseUrl ? { proxy_port: Number(new URL(proxyBaseUrl).port) } : {}),
-        config_hash: cfgHash,
-        process_marker: basename(tokenFile),
-        instance_id: randomUUID(),
-        started_at: new Date(startedAt).toISOString(),
-        healthy: true,
-        error: null,
-        status: 'running',
-      };
       while (!stopped && child === spawned && Date.now() - startedAt < startupMs) {
         if (!spawned.once && !alive(spawned.pid)) {
           startupError = 'Codex app-server exited during startup.';
           break;
         }
-        if (await probeConnection(next, 450)) {
+        let ready;
+        try { ready = await probeConnection(next, 450); } catch (err) {
+          await evict(next, err);
+          return;
+        }
+        if (ready) {
           if (!stopped && child === spawned) {
             atomicState(stateFile, next);
             connection = next;
@@ -399,12 +423,19 @@ export function createAppServerManager({
         }
         await sleep(60);
       }
+      if (badState) return;
+      await retire(next, spawned);
       if (stopped) return;
-      terminate(spawned);
       child = undefined;
       try { if (existsSync(tokenFile)) unlinkSync(tokenFile); } catch {}
       lastStartupError = startupError || 'Codex app-server startup timed out.';
       const bindCollision = /EADDRINUSE|address already in use|10048/i.test(lastStartupError);
+      // CIM returns only a PID. After an early exit retry once with observable stderr.
+      if (spawned.detachedOutOfJob && !captureWindowsExit && !alive(spawned.pid)) {
+        captureWindowsExit = true;
+        bindAttempt--;
+        continue;
+      }
       if (bindAttempt + 1 < maxBindAttempts && bindCollision) {
         clearTimeout(restart);
         restart = undefined;
@@ -414,20 +445,84 @@ export function createAppServerManager({
     }
   }
 
-  async function ensureRunning({ probe = false } = {}) {
+  // A live ChildProcess handle identifies our own child. A PID recovered from disk or
+  // returned by Windows CIM must prove it still owns the token-file argument before every signal.
+  async function retire(record, handle) {
+    if (!record?.pid || !alive(record.pid)) return;
+    const owned = handle?.kill && handle.pid === record.pid && handle.exitCode == null && handle.signalCode == null;
+    const verify = () => Boolean(record.process_marker) && verifyProcess(record.pid, record.process_marker);
+    if (!owned && (!await verify() || !await verify())) return;
+    terminate(owned ? handle : { pid: record.pid });
+    if (record.pid !== process.pid && alive(record.pid)) {
+      const gone = await waitForExit(record.pid, { timeoutMs: 2400, forceKillAfterMs: 1200, verifyBeforeKill: verify });
+      if (!gone && await verify()) throw new Error('Verified Codex app-server is still running (PID ' + record.pid + ').');
+    }
+  }
+
+  function evict(target, diagnostic) {
+    if (evicting) return evicting;
+    if (!ownsLock || stopped || (connection && connection.instance_id !== target.instance_id)) return Promise.resolve();
+    const handle = child;
+    child = undefined;
+    connection = undefined;
+    clearHealthTimer();
+    error = diagnostic.message;
+    badState = { ...target, status: 'quarantine', healthy: false, auth_token: null, ws_url: null,
+      retry_at: Date.now() + quarantineMs, diagnostic: diagnostic.details, error };
+    atomicState(stateFile, badState);
+    try { unlinkSync(tokenFile); } catch { /* Already consumed or removed. */ }
+    clearTimeout(restart);
+    restart = undefined;
+    evicting = retire(target, handle).catch((err) => {
+      badState.error = error = diagnostic.message + '\n' + err.message;
+      atomicState(stateFile, badState);
+    }).finally(() => { evicting = undefined; retry(); });
+    return evicting;
+  }
+
+  async function quarantine(id, message) {
+    const target = connection;
+    if (!target || !ownsLock || !id || target.instance_id !== id) {
+      return { ok: false, status: 409, error: 'Codex instance changed.' };
+    }
+    const diagnostic = configDiagnostic(message, target);
+    if (!diagnostic) return { ok: false, status: 400, error: 'Invalid configuration failure.' };
+    await evict(target, diagnostic);
+    return { ok: true, status: 200 };
+  }
+
+  function ensureRunning(options = {}) {
+    if (!checking) checking = checkRunning(options).catch((err) => {
+      error = err.message;
+      if (connection) publishHealth(false, error);
+      scheduleHealthCheck();
+      return getStatus();
+    }).finally(() => { checking = undefined; });
+    return checking;
+  }
+
+  async function checkRunning({ probe = false, admittingRun } = {}) {
+    await evicting;
     if (stopped) return getStatus();
     if (ownsLock && connection && alive(connection.pid)) {
       const { hash: wantHash } = currentGatewayConfig();
-      const configChanged = (proxyBaseUrl || connection.config_hash) && connection.config_hash !== wantHash;
+      const configChanged = connection.config_hash !== wantHash;
       const shouldProbe = probe || (healthIntervalMs > 0 && Date.now() - lastProbeAt > healthIntervalMs);
       let healthy = probeHealthy !== false;
       if (shouldProbe) {
         const target = connection;
-        healthy = await probeConnection(target, 800);
+        try { healthy = await probeConnection(target, 800); } catch (err) {
+          await evict(target, err);
+          return getStatus();
+        }
         if (connection !== target || stopped) return getStatus();
       }
       if (!healthy || configChanged) {
-        if (readActiveRuns(sessionsDir).length) {
+        if (activeCodexRuns().some((run) => run.run_id !== admittingRun)) {
+          if (configChanged && !connection.draining) {
+            connection = { ...connection, draining: true };
+            atomicState(stateFile, connection);
+          }
           if (!healthy) {
             publishHealth(false, 'Codex app-server unresponsive; waiting for active runs to finish before restarting.');
           } else {
@@ -437,28 +532,28 @@ export function createAppServerManager({
           return getStatus();
         }
         if (!healthy) error = 'Codex app-server unresponsive; restarting automatically.';
-        const prevPid = connection?.pid;
-        cleanup({ preserveActive: false });
-        if (prevPid && prevPid !== process.pid && alive(prevPid)) {
-          await waitForExit(prevPid, { timeoutMs: 2000, forceKillAfterMs: 1200 });
-        }
+        await cleanup();
         clearTimeout(restart);
         restart = undefined;
       } else {
+        if (connection.draining) {
+          connection = { ...connection, draining: false };
+          atomicState(stateFile, connection);
+        }
         if (shouldProbe) publishHealth(true, null);
         scheduleHealthCheck();
         return getStatus();
       }
     }
-    if (restart && !probe) return getStatus();
-    if (probe && restart) {
+    if (restart && !probe && (!badState || quarantineMatches(badState, currentGatewayConfig().identity))) return getStatus();
+    if (restart) {
       clearTimeout(restart);
       restart = undefined;
     }
     if (!observeOnly && !starting) {
-      starting = start().catch((err) => {
+      starting = start(admittingRun).catch((err) => {
         error = err.message;
-        terminate(child);
+        if (child?.kill) terminate(child);
         child = undefined;
         if (existsSync(tokenFile)) { try { unlinkSync(tokenFile); } catch {} }
         retry();
@@ -480,7 +575,8 @@ export function createAppServerManager({
 
   async function restartService({ force = false } = {}) {
     if (stopped) return { ok: false, status: 503, error: 'Codex app-server manager is stopped.' };
-    if (starting) await starting;
+    await checking;
+    await evicting;
     const prev = connection || readJsonSafe(stateFile);
     const prevSig = instanceSignature(prev);
     const prevPid = prev?.status === 'running' ? prev.pid : null;
@@ -490,12 +586,12 @@ export function createAppServerManager({
     };
     const ownerBefore = observeOnly ? lockOwner() : '';
     const marker = prev?.process_marker;
-    const verified = external && (marker ? await verifyProcess(prev.pid, marker) : !observeOnly);
+    const verified = external && marker && await verifyProcess(prev.pid, marker);
     if (observeOnly && (!verified || !alive(Number(ownerBefore.split(' ')[0])) || ownerBefore !== lockOwner()
       || prevSig !== instanceSignature(readJsonSafe(stateFile)))) {
       return { ok: false, status: 409, error: 'No verified Codex app-server with a live manager to restart.' };
     }
-    const active = force === true ? [] : readActiveRuns(sessionsDir);
+    const active = force === true ? [] : activeCodexRuns();
     if (active.length) {
       return {
         ok: false,
@@ -510,10 +606,11 @@ export function createAppServerManager({
     failures = 0;
 
     if (ownsLock) {
-      cleanup({ preserveActive: false });
-      if (prevPid && prevPid !== process.pid && alive(prevPid)) {
-        await waitForExit(prevPid, { timeoutMs: 2500, forceKillAfterMs: 1500 });
+      if (badState) {
+        await retire(badState);
+        badState = null;
       }
+      await cleanup();
       const status = await ensureRunning({ probe: true });
       if (!status.running) {
         return { ok: false, status: 500, error: status.error || 'Codex app-server 重启失败。', app_server: status };
@@ -530,6 +627,7 @@ export function createAppServerManager({
           app_server: getStatus(),
         };
       }
+      if (!await verifyProcess(prevPid, marker)) return { ok: false, status: 409, error: 'Codex process identity changed.' };
       terminate({ pid: prevPid });
     }
 
@@ -545,7 +643,7 @@ export function createAppServerManager({
         } else if (!observeOnly && external && !forcedKillSent && prevPid !== process.pid
             && Date.now() >= forceKillAt && process.platform !== 'win32') {
           forcedKillSent = true;
-          try { process.kill(prevPid, 'SIGKILL'); } catch { /* ignore */ }
+          try { if (await verifyProcess(prevPid, marker)) process.kill(prevPid, 'SIGKILL'); } catch { /* ignore */ }
         }
       }
 
@@ -597,12 +695,12 @@ export function createAppServerManager({
     return interruptCoreRun(runId, { sessionsDir, connect, getState: () => connection || readJsonSafe(stateFile) });
   }
 
-  function cleanup({ preserveActive = false } = {}) {
+  async function cleanup({ preserveActive = false } = {}) {
     clearHealthTimer();
     if (!ownsLock) return;
     if (preserveActive && connection?.status === 'running' && alive(connection.pid)) {
       let hasActive = false;
-      try { hasActive = readActiveRuns(sessionsDir).length > 0; } catch { /* Best effort. */ }
+      try { hasActive = activeCodexRuns().length > 0; } catch { /* Best effort. */ }
       if (hasActive || child?.detachedOutOfJob) {
         // Let the reloaded plugin host adopt the live app-server without dropping active turns.
         if (existsSync(tokenFile)) { try { unlinkSync(tokenFile); } catch {} }
@@ -611,13 +709,12 @@ export function createAppServerManager({
         return;
       }
     }
-    const prevChild = child;
-    terminate(prevChild);
+    const prev = connection;
+    const handle = child;
     child = undefined;
-    if (!prevChild && connection?.status === 'running' && alive(connection.pid)) {
-      terminate({ pid: connection.pid });
-    }
-    clearPublished('stopped');
+    if (prev) await retire(prev, handle);
+    else if (handle?.kill) terminate(handle);
+    if (!badState) clearPublished('stopped');
     if (existsSync(tokenFile)) { try { unlinkSync(tokenFile); } catch {} }
     try { if (readFileSync(lockFile, 'utf8') === owner) unlinkSync(lockFile); } catch {}
     ownsLock = false;
@@ -625,12 +722,16 @@ export function createAppServerManager({
 
   const atExit = () => { stopped = true; try { cleanup({ preserveActive: true }); } catch { /* Process is exiting. */ } };
   process.once('exit', atExit);
-  return { getStatus, ensureRunning, restart: restartService, interruptRun, async stop() {
+  return { getStatus, ensureRunning, quarantine, restart(options) {
+    if (!restarting) restarting = restartService(options).finally(() => { restarting = undefined; });
+    return restarting;
+  }, interruptRun, async stop() {
     stopped = true;
     clearHealthTimer();
     clearTimeout(restart);
-    await starting;
+    await checking;
+    await evicting;
     process.off('exit', atExit);
-    cleanup();
+    await cleanup();
   } };
 }
