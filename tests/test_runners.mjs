@@ -89,7 +89,7 @@ test('CLI help is cached per executable and subcommand, including failed probes,
 });
 
 test('each runner imports independently and exposes its inspect route and Live controls', (t) => {
-  const keys = ['persistent', 'steer', 'askGemini', 'boardMcp', 'osSandbox', 'resume', 'fork',
+  const keys = ['persistent', 'steer', 'askGemini', 'boardMcp', 'cuaMcp', 'osSandbox', 'resume', 'fork',
     'interrupt', 'readOnly', 'effort', 'reconcile', 'structuredOutput', 'usage'].sort();
   for (const module of ['opencode', 'claude', 'gemini', 'pi', 'stepcode', 'acp', 'declarative', 'codex', 'registry']) {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `await import('./core/runners/${module}.mjs')`],
@@ -108,6 +108,7 @@ test('each runner imports independently and exposes its inspect route and Live c
     assert.equal(capabilities.osSandbox, ['codex', 'grok'].includes(id));
     assert.equal(capabilities.askGemini, id === 'codex');
     assert.equal(capabilities.boardMcp, ['codex', 'opencode', 'claude', 'gemini', 'step'].includes(id));
+    assert.equal(capabilities.cuaMcp, id === 'codex');
     const remote = ['codex', 'opencode'].includes(id);
     const steered = ['codex', 'opencode', 'pi', 'step'].includes(id);
     assert.deepEqual([capabilities.persistent, capabilities.reconcile, capabilities.steer], [id === 'acp' || steered, remote, steered]);
@@ -126,7 +127,7 @@ function checkReceipt(done, sessionsDir, { readOnly, effort, transport = 'cli' }
   for (const data of [done, done.result, session, Object.values(session.turn_details).at(-1)]) {
     assert.deepEqual([data.applied_read_only, data.applied_effort, data.transport], [readOnly, effort, transport], done.cli);
     assert.deepEqual(data.runtime_capabilities, done.runtime_capabilities);
-    assert.equal(Object.keys(data.runtime_capabilities).length, 13);
+    assert.equal(Object.keys(data.runtime_capabilities).length, 14);
   }
   const journal = join(runDirectory(done.run_id, sessionsDir), 'events.jsonl');
   assert.deepEqual(turnEvidence(journal, done.codex_thread_id, done.turn_id).usage, done.result.usage);

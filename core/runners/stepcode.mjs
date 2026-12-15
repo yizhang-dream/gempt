@@ -305,6 +305,7 @@ export const stepcodeRunner = {
     steer: true,
     askGemini: false,
     boardMcp: true,
+    cuaMcp: false,
     osSandbox: false,
     resume: true,
     fork: true,

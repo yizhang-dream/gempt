@@ -8,6 +8,7 @@ import {
   readPluginMcpToolsOption, readPluginOptions, resolveConfigPath,
   resolveMagpieConfigDir, resolveSessionsDir, withConfigTransaction,
 } from './config.mjs';
+import { getCuaConfig, redactCuaConfig, resolveCuaMcpServer } from './cua.mjs';
 import {
   compactRunsDatabase, directoryBytes, pruneCodexHomeTemps, pruneHookStateFiles,
   pruneStaleTempDirs, pruneStepHomeCaches,
@@ -1136,6 +1137,82 @@ export async function runDoctor({
   checks.push(aclCheck);
   if (aclCheck.status === 'warn' && aclCheck.hint) {
     addManual('Repair Windows Codex sandbox ACL', aclCheck.hint);
+  }
+
+  // 8b. Opt-in CUA (cua-driver MCP) check
+  const cuaCfg = getCuaConfig(configData || {});
+  const cuaRedacted = redactCuaConfig(cuaCfg);
+  if (!cuaCfg.enabled) {
+    checks.push({
+      id: 'cua',
+      title: 'CUA (cua-driver MCP)',
+      status: 'skip',
+      summary: 'disabled (opt-in via cua.enabled=true)',
+      details: [],
+      data: cuaRedacted,
+    });
+  } else {
+    const resolvedCua = resolveCuaMcpServer(configData || {}, env, { platform, home });
+    if (cuaCfg.transport === 'http') {
+      if (!resolvedCua.ok) {
+        checks.push({
+          id: 'cua',
+          title: 'CUA (cua-driver MCP)',
+          status: 'warn',
+          summary: 'enabled (http) · invalid or missing cua.url',
+          details: [`Transport: http`, `URL: ${cuaCfg.url || '(unset)'}`],
+          hint: resolvedCua.hint,
+          data: { ...cuaRedacted, reason: resolvedCua.reason },
+        });
+      } else {
+        checks.push({
+          id: 'cua',
+          title: 'CUA (cua-driver MCP)',
+          status: 'pass',
+          summary: `enabled (http) · ${resolvedCua.summary.url}`,
+          details: [
+            `Transport: http`,
+            `URL: ${resolvedCua.summary.url}`,
+            `Headers: ${resolvedCua.summary.header_keys.length ? `${resolvedCua.summary.header_keys.length} configured (${resolvedCua.summary.header_keys.join(', ')})` : 'none'}`,
+          ],
+          data: { ...cuaRedacted, resolved_url: resolvedCua.summary.url },
+        });
+      }
+    } else if (!resolvedCua.ok) {
+      checks.push({
+        id: 'cua',
+        title: 'CUA (cua-driver MCP)',
+        status: 'warn',
+        summary: 'enabled (stdio) · cua-driver binary not found',
+        details: [`Transport: stdio`, `Configured command: ${cuaCfg.command || '(auto-detect)'}`],
+        hint: resolvedCua.hint,
+        data: { ...cuaRedacted, reason: resolvedCua.reason },
+      });
+      addManual('Install or configure cua-driver', 'Install cua-driver on PATH / ~/.local/bin or set cua.command in ~/.config/gempt/config.json');
+    } else {
+      const cuaVer = await probeVersionFn(resolvedCua.server.command, { env, platform, timeoutMs: 1500 });
+      const verOk = Boolean(cuaVer?.ok || cuaVer?.version);
+      checks.push({
+        id: 'cua',
+        title: 'CUA (cua-driver MCP)',
+        status: verOk ? 'pass' : 'warn',
+        summary: verOk
+          ? `enabled (stdio) · ${cuaVer.version ? `v${cuaVer.version}` : 'ready'} (${resolvedCua.server.command})`
+          : `enabled (stdio) · version probe failed (${cuaVer?.error || 'error'})`,
+        details: [
+          `Transport: stdio`,
+          `Binary: ${resolvedCua.server.command}${cuaVer?.version ? ` (v${cuaVer.version})` : ''}`,
+          `Args: ${resolvedCua.summary.args.join(' ') || '(none)'}`,
+        ],
+        ...(!verOk ? { hint: `Verify \`${resolvedCua.server.command} --version\` succeeds` } : {}),
+        data: {
+          ...cuaRedacted,
+          resolved_command: resolvedCua.server.command,
+          version: cuaVer?.version || '',
+          probe_error: verOk ? null : (cuaVer?.error || 'version probe failed'),
+        },
+      });
+    }
   }
 
   // 9. Optional zero-token CLI contract audit (`gempt doctor --check`)

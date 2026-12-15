@@ -352,6 +352,7 @@ export function createDeclarativeRunner(spec) {
     steer: false,
     askGemini: false,
     boardMcp: false,
+    cuaMcp: false,
     osSandbox: spec.readOnly === 'os_sandbox',
     resume: true,
     fork: Boolean(spec.fork),

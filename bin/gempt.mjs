@@ -53,7 +53,7 @@ const goalOptions = { goal: string, 'goal-file': string, cwd: string, tier: stri
 const commands = {
   doctor: { fix: flag, compact: flag, check: flag, 'reset-cooldown': flag },
   'install-agy': { target: string, source: string, force: flag },
-  run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string },
+  run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string, cua: flag },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
   'restart-server': { force: flag },
   version: {},
@@ -93,7 +93,7 @@ const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER]
 const usages = {
   doctor: '[--fix] [--compact] [--check] [--reset-cooldown]',
   'install-agy': '[--target PATH] [--source PATH] [--force]',
-  run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI]`,
+  run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI] [--cua]`,
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
   mcp: '',
   discover: '',
@@ -655,6 +655,7 @@ async function main([command, ...args]) {
       const waitSec = Number.isFinite(syncBudget) && syncBudget > 0 ? Math.min(syncBudget, 10) : 0;
       const runPayload = { ...args, access, workspace, title: values.title, timeout_sec: timeoutSec,
         ...(cliChoice ? { cli: cliChoice } : {}),
+        ...(values.cua ? { cua: true } : {}),
         background: waitSec === 0, sandbox: access === 'inspect' ? 'read-only' : undefined, mcp: true,
         expected_report: 'Report concisely: changed files, verification commands/results, and any remaining blockers. Omit verbose raw logs.',
       };

@@ -43,6 +43,7 @@ export const TOOLS = [
       timeout_sec: timeoutSchema,
       wait_sec: { type: 'number', minimum: 0, maximum: 10 },
       background: { type: 'boolean' },
+      cua: { type: 'boolean', default: false, description: 'Opt-in cua-driver MCP (needs cua.enabled & change).' },
       ...qualityGateProperties,
     }, ['goal']),
   tool('gpt_ask',

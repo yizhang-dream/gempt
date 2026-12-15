@@ -97,7 +97,7 @@ test('declarative capability metadata names unavailable controls', () => {
   const runner = createDeclarativeRunner(DECLARATIVE_SPECS.find((spec) => spec.id === 'qoder'));
   assert.deepEqual(declarativeDegradedCapabilities(), ['board_mcp_unavailable', 'steer_unavailable']);
   assert.deepEqual(Object.keys(runner.capabilities).sort(), [
-    'askGemini', 'boardMcp', 'effort', 'fork', 'interrupt', 'osSandbox', 'persistent', 'readOnly', 'reconcile', 'resume', 'steer', 'structuredOutput', 'usage',
+    'askGemini', 'boardMcp', 'cuaMcp', 'effort', 'fork', 'interrupt', 'osSandbox', 'persistent', 'readOnly', 'reconcile', 'resume', 'steer', 'structuredOutput', 'usage',
   ]);
 });
 

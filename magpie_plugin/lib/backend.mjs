@@ -645,7 +645,7 @@ export async function updateSettings(settings, { configPath, magpieConfigDir, sc
   if (scope != null && !['global', 'conversation'].includes(scope)) return { ok: false, status: 400, error: 'Invalid settings scope.' };
   const scoped = scope === 'conversation' || (!scope && Boolean(conversationId));
   const policySections = ['routing_policy', 'execution', 'tiers'];
-  const advancedEdits = Object.fromEntries(['magpie', 'media', 'routing_policy', 'utility', 'economist', 'codex', 'execution', 'limits', 'ui'].map((section) =>
+  const advancedEdits = Object.fromEntries(['magpie', 'media', 'routing_policy', 'utility', 'economist', 'codex', 'execution', 'limits', 'ui', 'cua'].map((section) =>
     [section, (loaded, value) => editAdvancedSettings(loaded, section, value, defaultGatewayFromEnv())]));
   const edits = {
     ...advancedEdits,

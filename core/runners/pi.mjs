@@ -158,6 +158,7 @@ export const piRunner = {
     steer: true,
     askGemini: false,
     boardMcp: false,
+    cuaMcp: false,
     osSandbox: false,
     resume: true,
     fork: true,

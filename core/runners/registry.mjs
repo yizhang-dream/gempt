@@ -89,7 +89,7 @@ export function buildZeroCliError(detected = []) {
   };
 }
 
-export function resolveRunnerId({ requested = '', model = '', access, sandbox, cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = {} } = /** @type {Record<string, any>} */ ({})) {
+export function resolveRunnerId({ requested = '', model = '', access, sandbox, cua = false, cfg = /** @type {Record<string, any>} */ ({}), env = process.env, opts = {} } = /** @type {Record<string, any>} */ ({})) {
   const rawRequested = String(requested || '').trim().toLowerCase();
   const configuredDefault = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase() || 'auto';
   if (configuredDefault !== 'auto' && rawRequested && rawRequested !== 'auto' && rawRequested !== configuredDefault && opts.allowCliOverride !== true) {
@@ -124,6 +124,15 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
         error: info.error || `Execution CLI '${runner.label}' (${target}) is not installed. Install with: ${runner.installHint}`,
       };
     }
+    if (cua && !info.capabilities?.cuaMcp) {
+      return {
+        ok: false,
+        cli: target,
+        runner,
+        cua_unsupported: true,
+        error: `Execution CLI '${runner.label}' (${target}) does not support CUA MCP attachment (cua=true). Use cli='codex' or omit cua.`,
+      };
+    }
     return {
       ok: true,
       cli: target,
@@ -141,9 +150,14 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
   let first;
   let selected;
   let skippedOpen = false;
+  let skippedCuaUnsupported = false;
   for (const runner of candidates) {
     const info = detectRunner(runner, cfg, env, opts);
     if (!info.available) continue;
+    if (cua && !info.capabilities?.cuaMcp) {
+      skippedCuaUnsupported = true;
+      continue;
+    }
     first ??= info;
     if (isOpen(runner.id)) {
       skippedOpen = true;
@@ -153,7 +167,17 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
     selected = info;
     break;
   }
-  if (!first) return buildZeroCliError();
+  if (!first) {
+    if (cua && skippedCuaUnsupported) {
+      return {
+        ok: false,
+        cli: null,
+        cua_unsupported: true,
+        error: 'No installed execution CLI supports CUA MCP attachment (cua=true). Install Codex CLI (`npm install -g @openai/codex`) or omit cua.',
+      };
+    }
+    return buildZeroCliError();
+  }
   if (!selected && skippedOpen) {
     return {
       ok: false,

@@ -7,13 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeTitle, readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { checkWorkSplitDispatch, getEconomistConfig, getWorkSplit, getExecutionConfig, getExecSandboxConfig, getMcpEffort, hasRuntimeConfig, hookStatePath, policySnapshot, resolveEffectiveConfig, VALID_SANDBOXES, workSplitBypass } from './config.mjs';
+import { assertCuaDispatchAllowed, collectDisplayEnv } from './cua.mjs';
 import { turnFreshControlAsync, turnQuotas } from './host-fresh.mjs';
 import { deadlineForTimeout } from './timeout.mjs';
 import { resolveExecTimeoutSec, validateExecTimeoutSec } from '../magpie_plugin/lib/routing.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { atomicJson, isValidSessionId, resolvePath, validateSessionId, withLock, withLockSync, withinPath } from './state.mjs';
 import { assertShareWorktree, ensureShareWorktree, ownedPathSettings, recordSourceCwd, samePath } from './worktrees.mjs';
-
 import { getRunner, nativeSessionId, runtimeCapabilities } from './runners/registry.mjs';
 import { recordRunOutcome } from './run-pipeline.mjs';
 import { terminateProcessTree } from './runners/detect.mjs';
@@ -629,9 +629,7 @@ export async function dispatchRun(args, {
       const econEnabled = econCfg.enabled !== false && econCfg.mode !== 'off';
       if (!resume && !args.fresh && hostId) {
         const ttlMs = econEnabled ? Math.max(WARM_SESSION_TTL_MS, (econCfg.warm_ttl_sec ?? 300) * 1000, 3_600_000) : WARM_SESSION_TTL_MS;
-        candidates = recentExecRuns(sessions, hostId, cwd, readRun, {
-          states: econEnabled ? ['finished', 'failed', 'interrupted'] : ['finished'], ttlMs,
-        });
+        candidates = recentExecRuns(sessions, hostId, cwd, readRun, { states: econEnabled ? ['finished', 'failed', 'interrupted'] : ['finished'], ttlMs }).filter((run) => Boolean(run.cua) === Boolean(args.cua === true));
       }
       if (candidates.length || (econEnabled && hasRuntimeConfig(rawCfg))) {
         const family = args.gemini_family || (!policyPre || hostContext.conversation_id === policyPre ? hostContext.gemini_family : undefined);
@@ -732,6 +730,7 @@ export async function dispatchRun(args, {
         const gate = hostRoot ? checkWorkSplitDispatch(workSplit, 'gpt_run', args, { bypass })
           : checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' }, { worker: Boolean(parent), bypass });
         if (!gate.allowed) throw new Error(gate.reason);
+        assertCuaDispatchAllowed({ args, cfg, env, isReadOnly, getExecutionConfig, getRunner, runError });
         const { unrestrictedInspect } = getExecSandboxConfig(cfg, args);
         if (workSplit === 'assist' && resumePrior && (resumePrior.worktree_path || resumePrior.workspace === 'share'
             || resumePrior.access === 'change' || (!unrestrictedInspect && resumePrior.sandbox !== 'read-only'))) {
@@ -792,8 +791,7 @@ export async function dispatchRun(args, {
           ...(args.swarm_id ? { swarm_id: String(args.swarm_id) } : {}),
           ...(args.swarm_agent ? { swarm_agent: String(args.swarm_agent) } : {}),
           ...(effectiveFork ? { fork_mode: 'summary_fallback' } : {}),
-          ...(args.cli ? { cli: String(args.cli) } : {}),
-          ...(args.model ? { model: String(args.model) } : {}),
+          ...(args.cli ? { cli: String(args.cli) } : {}), ...(args.model ? { model: String(args.model) } : {}), ...(args.cua === true ? { cua: true } : {}),
         };
         if (lead) {
           record.swarm_id = `lead-${id}`;
@@ -866,7 +864,7 @@ export async function dispatchRun(args, {
   const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined, caller_pinned: callerPinned,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
-  const launchEnv = { ...env };
+  const launchEnv = { ...env, ...(args.cua === true ? collectDisplayEnv(env) : {}) };
   if (host.swarmId) {
     launchEnv.GEMPT_SWARM_ID = host.swarmId;
     launchEnv.GEMPT_AGENT_NAME = host.swarmAgent;

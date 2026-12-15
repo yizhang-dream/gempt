@@ -5,7 +5,10 @@ import { dirname, join, resolve } from 'node:path';
 import { isAstraModel } from '../magpie_plugin/lib/routing.mjs';
 import { WORKLOAD } from './assets.mjs';
 import { RUNTIME_ROOT, resolvePluginRoot } from './bundle-paths.mjs';
+import { CUA_SETTING_RULES, DEFAULT_CUA, getCuaConfig, normalizeCuaConfig, normalizeCuaUrl } from './cua.mjs';
 import { withLockSync } from './state.mjs';
+
+export { DEFAULT_CUA, getCuaConfig, normalizeCuaConfig };
 
 export const GEMPT_VERSION = readJsonSafe(join(RUNTIME_ROOT, 'package.json'))?.version
   || readJsonSafe(join(resolvePluginRoot(), 'plugin.json'))?.version || '1.0.2';
@@ -266,6 +269,7 @@ export function normalizeConfig(rawCfg) {
       ...(base.utility && typeof base.utility === 'object' && !Array.isArray(base.utility) ? base.utility : {}),
     },
     economist: normalizeEconomistConfig(base.economist),
+    cua: normalizeCuaConfig(base.cua),
   };
 }
 
@@ -1024,6 +1028,7 @@ const settingRules = {
     soft_threshold_ratio: (value) => value === null || (Number.isFinite(value) && value > 0 && value < 1),
   },
   ui: { language: (value) => UI_LANGUAGES.includes(value) },
+  cua: CUA_SETTING_RULES,
 };
 
 export function editAdvancedSettings({ data }, section, fields, fallbackUrl = DEFAULT_MAGPIE_URL) {
@@ -1085,6 +1090,24 @@ export function editAdvancedSettings({ data }, section, fields, fallbackUrl = DE
   if (section === 'economist') {
     if (typeof patch.mode === 'string') patch.mode = patch.mode.toLowerCase();
     return { next: { ...data, economist: { ...normalizeEconomistConfig(data.economist), ...patch } } };
+  }
+  if (section === 'cua') {
+    const existingCua = normalizeCuaConfig(data.cua);
+    const nextCua = { ...existingCua };
+    if (patch.transport !== undefined) nextCua.transport = patch.transport.toLowerCase();
+    if (patch.url !== undefined) {
+      const prevUrl = existingCua.url ? (normalizeCuaUrl(existingCua.url) || existingCua.url) : '';
+      const nextUrl = patch.url ? normalizeCuaUrl(patch.url) : '';
+      nextCua.url = nextUrl;
+      if (nextUrl !== prevUrl && patch.headers === undefined) {
+        nextCua.headers = {};
+      }
+    }
+    for (const key of ['enabled', 'command', 'args', 'env', 'headers', 'startup_timeout_sec', 'tool_timeout_sec']) {
+      if (Object.hasOwn(patch, key)) nextCua[key] = patch[key];
+    }
+    if (patch.clear_headers) nextCua.headers = {};
+    return { next: { ...data, cua: normalizeCuaConfig(nextCua) } };
   }
   return { next: { ...data, [section]: { ...data[section], ...patch } } };
 }

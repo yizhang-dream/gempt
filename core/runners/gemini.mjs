@@ -47,6 +47,7 @@ export const geminiRunner = {
     steer: false,
     askGemini: false,
     boardMcp: true,
+    cuaMcp: false,
     osSandbox: false,
     resume: true,
     fork: false,

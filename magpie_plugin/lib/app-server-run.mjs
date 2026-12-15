@@ -14,6 +14,7 @@ import { runCancelRequested, saveRun, toolReplyPath } from '../../core/runs.mjs'
 import { updateRunState } from '../../core/runs-io.mjs';
 import { canonicalizeTouchedPath } from '../../core/worktrees.mjs';
 import { configuredStallLimits, effectiveIsolation, getApprovalPolicy, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
+import { CUA_DEVELOPER_INSTRUCTIONS } from '../../core/cua.mjs';
 import { evaluateApproval, pendingApprovalRecord, readApprovalAllowlist, readApprovalDecision } from '../../core/approval-gate.mjs';
 import { parseStructuredDiff } from './worktree-api.mjs';
 
@@ -102,7 +103,7 @@ export function parseLiveDiffSnapshot(params = /** @type {Record<string, any>} *
 
 export async function runAppServer({ configPath, env, runFile, sessionId, onIdentity, prompt, cwd, model,
   effort, sandbox, networkAccess, requireExactSandbox, approvalPolicy, threadId, gatewayUrl, timeoutSec, maxFreshTokens = undefined, limits = undefined, sandboxUpgraded, interruptConfirmMs = 3000, platform = process.platform,
-  sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp, outputSchema = null }) {
+  sessionsDir, swarmId, swarmAgent, nativeFork, onForkMode, useBoardMcp, cua = false, extraMcpServers = null, outputSchema = null }) {
   const isSwarm = Boolean(swarmId && swarmAgent);
   const board = isSwarm ? await import('../../core/board-mcp.mjs') : null;
   const swarmTools = board?.BOARD_TOOLS.filter((tool) => tool.name !== 'board_ask').map((t) => ({ type: 'function', ...t })) || [];
@@ -218,6 +219,11 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       markProgress();
     } else if (entry.type === 'agentMessage') {
       observeMessage(entry.id, entry.text);
+    } else if (entry.type === 'mcpToolCall') {
+      markProgress();
+      if (entry.status === 'completed' && !entry.error) {
+        progress.consecutive_failed_commands = 0;
+      }
     } else if (entry.type === 'commandExecution' && Number.isInteger(entry.exitCode)
       && !Number.isInteger(commands.get(entry.id)?.exit_code)) {
       if (entry.exitCode === 0) {
@@ -349,6 +355,16 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       }
       progress.touched_files = [...touched].slice(-200);
       if (touched.size) record.touched_files = [...touched];
+    } else if (entry.type === 'mcpToolCall') {
+      const label = [entry.server, entry.tool].filter(Boolean).join('.');
+      if (label) {
+        progress.last_mcp_tool = {
+          id: entry.id || null,
+          server: entry.server || null,
+          tool: entry.tool || null,
+          status: entry.status || null,
+        };
+      }
     }
   };
 
@@ -492,6 +508,9 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
             }
           })());
         } else client.reply(id, { success: false, contentItems: [{ type: 'inputText', text: 'Unsupported tool.' }] });
+      } else if (method === 'mcpServer/elicitation/request') {
+        markProgress();
+        client.reply(id, { action: 'decline', content: null });
       } else {
         const cfg = readJsonSafe(resolveConfigPath(configPath));
         const gatePolicy = getApprovalPolicy(cfg);
@@ -565,9 +584,17 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         break;
       case 'item/started':
       case 'item/completed':
-        if (method === 'item/completed') observeItem(params.item);
+        if (method === 'item/started' && params.item?.type === 'mcpToolCall') {
+          markProgress();
+          updateStallWarning();
+        } else if (method === 'item/completed') observeItem(params.item);
         item(params.item);
         save(true);
+        break;
+      case 'item/mcpToolCall/progress':
+        markProgress();
+        updateStallWarning();
+        save();
         break;
       case 'item/agentMessage/delta': {
         const text = (messages.get(params.itemId) || '') + params.delta;
@@ -607,16 +634,29 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   try {
     client = await connectAppServer(state, onEvent);
     client.onFailure(fail);
-    const developerInstructions = isSwarm
-      ? `${DEVELOPER_INSTRUCTIONS}\n${SWARM_DEVELOPER_INSTRUCTIONS}`
-      : DEVELOPER_INSTRUCTIONS;
+    const extraServers = extraMcpServers && typeof extraMcpServers === 'object' && !Array.isArray(extraMcpServers)
+      ? Object.fromEntries(Object.entries(extraMcpServers).filter(([k, v]) => typeof k === 'string' && k && v && typeof v === 'object'))
+      : null;
+    const startMcpServers = extraServers && Object.keys(extraServers).length ? extraServers : null;
+    const cuaActive = Boolean(cua || startMcpServers?.cua_driver);
+    const developerInstructions = [
+      DEVELOPER_INSTRUCTIONS,
+      isSwarm ? SWARM_DEVELOPER_INSTRUCTIONS : '',
+      cuaActive ? CUA_DEVELOPER_INSTRUCTIONS : '',
+    ].filter(Boolean).join('\n');
     const dynamicTools = isSwarm ? [ASK_GEMINI, ...swarmTools] : [ASK_GEMINI];
     const common = { cwd, model, modelProvider: PROVIDER, sandbox, approvalPolicy, developerInstructions };
     // Fork and resume inherit dynamic tools. A child of a solo thread needs its own board MCP identity.
     const spec = useBoardMcp && getBoardMcpSpec({ swarmId, swarmAgent, sessionsDir, configPath, env });
-    const inherited = spec ? { ...common, config: { mcp_servers: { gempt_board: {
-      command: spec.command[0], args: spec.command.slice(1), env: spec.environment,
-    } } } } : common;
+    const inheritedMcpServers = {
+      ...(startMcpServers || {}),
+      ...(spec ? { gempt_board: { command: spec.command[0], args: spec.command.slice(1), env: spec.environment } } : {}),
+    };
+    const withMcpServers = (base, servers) => (servers && Object.keys(servers).length
+      ? { ...base, config: { ...(base.config || {}), mcp_servers: servers } }
+      : base);
+    const startParams = withMcpServers(common, startMcpServers);
+    const inherited = withMcpServers(common, inheritedMcpServers);
     const sandboxTypes = Object.values(SANDBOX_TYPES);
     const fold = (path) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
     function confirmedSandbox(thread) {
@@ -651,7 +691,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         thread = await client.request('thread/resume', { ...inherited, threadId, excludeTurns: true }, deadline === null ? undefined : remaining());
       } else {
         usedFreshStart = true;
-        thread = await client.request('thread/start', { ...common, dynamicTools, allowProviderModelFallback: false }, deadline === null ? undefined : remaining());
+        thread = await client.request('thread/start', { ...startParams, dynamicTools, allowProviderModelFallback: false }, deadline === null ? undefined : remaining());
       }
     }
     if (threadId && thread.thread.id !== threadId) throw new Error('Codex returned a different thread on resume.');
@@ -742,7 +782,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
         if (!terminalTurn(turn)) {
           tools.clear();
           pendingChanged();
-          const resumed = await client.request('thread/resume', { ...common, threadId: progress.thread_id });
+          const resumed = await client.request('thread/resume', { ...inherited, threadId: progress.thread_id });
           if (resumed.thread?.id !== progress.thread_id) throw new Error('Codex returned a different thread on rejoin.');
           confirmedSandbox(resumed);
           await registerCache(progress.thread_id, null, true);

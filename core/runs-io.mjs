@@ -644,6 +644,7 @@ export function canReuseSession(session, run, target, workSplit, allowUpgrade, s
       || session.workspace === 'share' || session.host_conversation_id !== run.host_conversation_id
       || !session.cwd || !samePath(session.cwd, run.cwd) || !nativeSessionId(session) || !runtimeCapabilities(session).resume
       || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway
+      || Boolean(run.cua) !== Boolean(target.cua)
       || Date.now() - Date.parse(run.finished_at) > ttlMs) return false;
   if (workSplit === 'assist' && (session.access === 'change' || (!target.unrestrictedInspect
       && (session.sandbox !== 'read-only' || target.sandbox !== 'read-only')))) return false;
@@ -666,6 +667,7 @@ export function canAutoForkSession(session, run, target, sessionsDir, nowMsOrOpt
   if (!session || !run || !target || session.mode !== 'exec' || session.session_id !== run.session_id
       || session.host_conversation_id !== run.host_conversation_id
       || !nativeSessionId(session) || runtimeCapabilities(session).fork !== true
+      || Boolean(run.cua) !== Boolean(target.cua)
       || session.cli !== target.cli || session.model !== target.model || session.gateway !== target.gateway) return false;
   const finishedMs = Date.parse(run.finished_at || (allowRollbackFork ? run.updated_at : '') || '');
   if (!Number.isFinite(finishedMs) || nowMs - finishedMs > ttlMs || nowMs < finishedMs) return false;
@@ -940,6 +942,12 @@ export function validateDispatchInputs(args, { env = process.env, workflowParent
   const isReadOnly = args.access === 'inspect' || args.sandbox === 'read-only';
   if (workspace === 'share' && isReadOnly) {
     throw runError("workspace='share' is not allowed with read-only access ('inspect'); use workspace='inherit' for read-only inspection.", 400);
+  }
+  if (args.cua !== undefined && typeof args.cua !== 'boolean') {
+    throw runError('cua must be a boolean.', 400);
+  }
+  if (args.cua === true && isReadOnly) {
+    throw runError("cua=true requires writable access ('change'); it cannot be used with access='inspect' or sandbox='read-only'.", 400);
   }
   if (args.output_schema !== undefined && args.output_schema !== null && (typeof args.output_schema !== 'object' || Array.isArray(args.output_schema))) {
     throw runError('output_schema must be a JSON Schema object.', 400);

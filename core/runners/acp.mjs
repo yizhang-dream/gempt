@@ -8,6 +8,7 @@ const DEFAULT_CAPABILITIES = Object.freeze({
   steer: false,
   askGemini: false,
   boardMcp: false,
+  cuaMcp: false,
   osSandbox: false,
   resume: false,
   fork: false,

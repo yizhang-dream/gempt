@@ -389,6 +389,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     ...(args.cli ? { cli: args.cli } : {}),
     ...(args.effort ? { reasoning_effort: args.effort } : {}),
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
+    ...(args.cua === true ? { cua: true } : {}),
     verify_cmd: args.verify_cmd, max_verify_retries: args.max_verify_retries, owned_paths: args.owned_paths,
     host_conversation_id: args.host_conversation_id, gemini_family: args.gemini_family, mcp: true, session_id: sessionId,
     background: args.background ?? waitSec === 0, sandbox: access === 'inspect' ? 'read-only' : undefined,

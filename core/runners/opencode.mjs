@@ -1414,6 +1414,7 @@ export const opencodeRunner = {
     steer: true,
     askGemini: false,
     boardMcp: true,
+    cuaMcp: false,
     osSandbox: false,
     resume: true,
     fork: true,

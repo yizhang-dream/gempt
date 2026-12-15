@@ -23,6 +23,7 @@ import {
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
+import { resolveCuaMcpServer } from '../../../core/cua.mjs';
 import {
   TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
   pickSubscriptionPlan, probeMagpie, readJsonSafe, readState, resolveConfigPath,
@@ -603,6 +604,7 @@ export function createExecutionTools({
           sandbox: { type: 'string', enum: VALID_SANDBOXES },
           reasoning_effort: { type: 'string', enum: [...VALID_EFFORTS_SET] },
           background: { type: 'boolean', description: 'Return a run_id immediately. Use gempt-wait to await completion or gempt_ctl for a status snapshot.' },
+          cua: { type: 'boolean', default: false, description: 'Attach opt-in cua-driver MCP for GUI automation (requires cua.enabled in config and access="change").' },
           access: { type: 'string', enum: ['inspect', 'change'] },
           workspace: { type: 'string', enum: ['inherit', 'share'] },
           run_id: { type: 'string', pattern: '^[a-f0-9]{32}$', description: 'Optional caller-generated ID; repeat delivery of the same job will not start another worker.' },
@@ -707,6 +709,19 @@ export function createExecutionTools({
           effectiveSandbox = sandboxCeiling.sandbox;
         }
 
+        const cuaEnabledForRun = args.cua === true;
+        let cuaSpec = null;
+        if (cuaEnabledForRun) {
+          if (args.access === 'inspect' || effectiveSandbox === 'read-only') {
+            throw new Error("cua=true requires writable access ('change'); it cannot be used with access='inspect' or sandbox='read-only'.");
+          }
+          const resolvedCua = resolveCuaMcpServer(runtime.cfg, env);
+          if (!resolvedCua.ok) {
+            throw new Error(resolvedCua.hint ? `${resolvedCua.error} ${resolvedCua.hint}` : resolvedCua.error);
+          }
+          cuaSpec = resolvedCua;
+        }
+
         const allowChoreExec = args.access === 'inspect' || effectiveSandbox === 'read-only';
         const { resolved, autoEffortInfo, paired, effectiveRoute: baseEffectiveRoute } = await resolveGptTarget(
           runtime, args, priorSession, { allowChore: allowChoreExec, probeTimeoutMs },
@@ -764,7 +779,7 @@ export function createExecutionTools({
           const ecoModel = typeof rawEconomistDecision.selected_model === 'string' ? rawEconomistDecision.selected_model.trim() : '';
           if (ecoModel && ecoModel !== targetModel && isPairingModelId(ecoModel)
               && !sharedBreaker.isOpen(modelBreakerKey(ecoModel))
-              && execRunner(requestedCli, ecoModel, args.access, effectiveSandbox, cfgForDetect, configPath, env).ok) {
+              && execRunner(requestedCli, ecoModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun }).ok) {
             targetModel = ecoModel;
             economistRouted = true;
           }
@@ -803,7 +818,7 @@ export function createExecutionTools({
           });
           let chosen = null;
           for (const fb of fallbacks) {
-            const probe = execRunner(requestedCli, fb, args.access, effectiveSandbox, cfgForDetect, configPath, env);
+            const probe = execRunner(requestedCli, fb, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun });
             if (probe.ok) {
               chosen = { model: fb, runner: probe };
               break;
@@ -812,7 +827,7 @@ export function createExecutionTools({
           if (!chosen) {
             const remainSec = Math.max(1, Math.ceil(sharedBreaker.remainingCooldownMs(modelBreakerKey(targetModel)) / 1000));
             const snap = targetSnap || sharedBreaker.snapshot(modelBreakerKey(targetModel));
-            const probeRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env);
+            const probeRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun });
             if (execRunFile) {
               try {
                 const existing = readJsonSafe(execRunFile) || {};
@@ -833,12 +848,15 @@ export function createExecutionTools({
           targetModel = chosen.model;
         }
 
-        const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env);
+        const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun });
         if (!resolvedRunner.ok) {
           throw new Error(resolvedRunner.error);
         }
         const resolvedCli = resolvedRunner.cli;
         const runner = resolvedRunner.runner;
+        if (cuaEnabledForRun && !runner.capabilities?.cuaMcp) {
+          throw new Error(`Execution CLI '${runner.label || resolvedCli}' (${resolvedCli}) does not support CUA MCP attachment (cua=true). Use cli='codex' or omit cua.`);
+        }
 
         const limits = runtime.cfg?.limits || {};
         const maxFreshTokens = configuredMaxFreshTokens(limits);
@@ -988,6 +1006,8 @@ export function createExecutionTools({
             nativeFork: nativeFork && { ...nativeFork, prompt: withWorkerContext(nativeFork.prompt) },
             useBoardMcp: Boolean(resolvedCli === 'codex' && explicitWorker && (nativeFork
               ? !forkSourceHasDynamicBoardTools : (resume && !priorHasDynamicBoardTools))),
+            cua: cuaEnabledForRun,
+            ...(cuaSpec ? { extraMcpServers: { [cuaSpec.name]: cuaSpec.server } } : {}),
             onSessionMissing: resume ? freshPrompt : undefined,
             async onForkMode(mode) {
               recordIdentity({ fork_mode: mode });

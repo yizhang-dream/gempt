@@ -276,8 +276,8 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
   return { resolved, autoEffortInfo, paired: paired?.model || '', effectiveRoute };
 }
 
-export function execRunner(requested, model, access, sandbox, cfg, configPath, env) {
-  const runner = resolveRunnerId({ requested, model, access, sandbox, cfg, env });
+export function execRunner(requested, model, access, sandbox, cfg, configPath, env, { cua = false } = /** @type {Record<string, any>} */ ({})) {
+  const runner = resolveRunnerId({ requested, model, access, sandbox, cua, cfg, env });
   if (!runner.ok && ['auto', 'codex'].includes(requested || cfg.execution?.default_cli || 'auto')) {
     try {
       if (readAppServerState(configPath, env)?.ws_url) {
@@ -294,12 +294,14 @@ export async function warmExecTarget(args, options) {
   const model = resolved.execModel || resolved.model;
   const settings = getExecSandboxConfig(runtime.cfg, args);
   const sandbox = settings.sandbox || settings.defaultSandbox;
+  const cua = args.cua === true;
   const runner = execRunner(String(args.cli || '').trim().toLowerCase(), model, args.access, sandbox,
-    runtime.cfg, options.configPath, options.env);
+    runtime.cfg, options.configPath, options.env, { cua });
   return runner.ok ? {
     cli: runner.cli, model, execModel: model, tier: resolved.tier, effort: resolved.effort,
     fallbackModels: Array.isArray(resolved.fallbackModels) ? resolved.fallbackModels : [],
     gateway: runtime.baseUrl, sandbox,
+    ...(cua ? { cua: true } : {}),
     access: args.access === 'inspect' || sandbox === 'read-only' ? 'inspect' : 'change',
     unrestrictedInspect: settings.unrestrictedInspect,
   } : null;
