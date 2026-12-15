@@ -19,11 +19,11 @@ import {
 } from '../../../core/consensus.mjs';
 import { syncEconomistExecution } from '../../../core/economist-telemetry.mjs';
 import {
-  CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, effectiveIsolation, getExecSandboxConfig,
+  CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, effectiveIsolation, getApprovalPolicy, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
-import { resolveCuaMcpServer } from '../../../core/cua.mjs';
+import { assertCuaDispatchAllowed } from '../../../core/cua.mjs';
 import {
   TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
   pickSubscriptionPlan, probeMagpie, readJsonSafe, readState, resolveConfigPath,
@@ -710,17 +710,15 @@ export function createExecutionTools({
         }
 
         const cuaEnabledForRun = args.cua === true;
-        let cuaSpec = null;
-        if (cuaEnabledForRun) {
-          if (args.access === 'inspect' || effectiveSandbox === 'read-only') {
-            throw new Error("cua=true requires writable access ('change'); it cannot be used with access='inspect' or sandbox='read-only'.");
-          }
-          const resolvedCua = resolveCuaMcpServer(runtime.cfg, env);
-          if (!resolvedCua.ok) {
-            throw new Error(resolvedCua.hint ? `${resolvedCua.error} ${resolvedCua.hint}` : resolvedCua.error);
-          }
-          cuaSpec = resolvedCua;
-        }
+        const cuaSpec = cuaEnabledForRun
+          ? assertCuaDispatchAllowed({
+              args: { ...args, cua: true },
+              cfg: runtime.cfg,
+              env,
+              isReadOnly: args.access === 'inspect' || effectiveSandbox === 'read-only',
+              approvalPolicy: getApprovalPolicy(runtime.cfg),
+            })
+          : null;
 
         const allowChoreExec = args.access === 'inspect' || effectiveSandbox === 'read-only';
         const { resolved, autoEffortInfo, paired, effectiveRoute: baseEffectiveRoute } = await resolveGptTarget(
@@ -871,8 +869,11 @@ export function createExecutionTools({
         const priorHasDynamicBoardTools = priorSession?.codex_dynamic_board_tools === true;
         const compatibleBoardTools = resolvedCli !== 'codex' || (gptLead ? priorHasDynamicBoardTools
           : explicitWorker || !priorHasDynamicBoardTools);
+        const priorLastTurn = Object.values(priorSession?.turn_details || {}).at(-1);
+        const priorHasCua = Boolean(priorSession?.cua === true || priorLastTurn?.cua === true);
+        const compatibleCua = priorHasCua === cuaEnabledForRun;
         const canResumeRunner = Boolean(sameCli && (!sandboxUpgraded || resolvedCli === 'codex') && runner.capabilities.resume
-          && compatibleBoardTools && priorSession.runtime_capabilities?.resume !== false && resumeId);
+          && compatibleBoardTools && compatibleCua && priorSession.runtime_capabilities?.resume !== false && resumeId);
         const previousRunId = resolvedCli === 'gemini' && canResumeRunner
           ? Object.values(priorSession.turn_details || {}).at(-1)?.run_id : undefined;
         const hostId = args.host_conversation_id || priorSession?.host_conversation_id || null;
@@ -946,6 +947,8 @@ export function createExecutionTools({
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
           ...(sandboxUpgraded ? { sandbox_upgraded: true } : {}),
         };
+        if (cuaEnabledForRun) session.cua = true;
+        else delete session.cua;
         if (projection) {
           const { updateWorker } = await import('../../../core/swarm-bus.mjs');
           await updateWorker(projection.swarm_id, projection.swarm_agent, {
@@ -964,8 +967,10 @@ export function createExecutionTools({
         const nativeForkPrompt = swarmFork?.autoWarmFork && !swarmFork.prompt
           ? buildExecPrompt({ ...promptFields, isResume: true })
           : swarmFork?.prompt;
+        const forkSourceHasCua = Boolean(source?.cua === true);
         nativeFork = runner.capabilities.fork && !priorSession && source?.cli === resolvedCli
           && source.model === targetModel && source.runtime_capabilities?.fork !== false
+          && forkSourceHasCua === cuaEnabledForRun
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: nativeForkPrompt } : null;
         const effectiveRoute = baseEffectiveRoute
@@ -994,6 +999,7 @@ export function createExecutionTools({
         }
         if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
         let fellBack = false;
+        let turnIdentityObserved = false;
         function freshPrompt() {
           if (runCancelRequested(execRunFile)) throw new TurnInterrupted('Run cancelled.');
           fellBack = true;
@@ -1044,6 +1050,7 @@ export function createExecutionTools({
             swarmAgent: boardAgent,
             outputSchema: args.output_schema && typeof args.output_schema === 'object' ? args.output_schema : undefined,
             onIdentity(threadId, turnId, observedSandbox, runnerSid) {
+              if (turnId) turnIdentityObserved = true;
               session.native_session_id = runnerSid || (resolvedCli === 'codex' ? threadId : null);
               recordIdentity({ native_session_id: session.native_session_id });
               session.cli = resolvedCli;
@@ -1061,8 +1068,12 @@ export function createExecutionTools({
             try {
               return await runTurn(canResumeRunner, promptForTurn(canResumeRunner));
             } catch (error) {
+              const isPreTurnResumeMissing = !error?.turnStarted && !turnIdentityObserved && (
+                error?.resumeThreadMissing === true
+                || /no session found|session not found|thread not found/i.test(error?.message || error)
+              );
               if (!canResumeRunner || fellBack || error instanceof TurnInterrupted || error?.remoteTurnUnconfirmed
-                || !/no session found|session not found|thread not found/i.test(error?.message || error)) throw error;
+                || !isPreTurnResumeMissing) throw error;
               return runTurn(false, freshPrompt());
             }
           }, { runId: args.run_id, turnId: () => session.turn_id, model: targetModel, sessionsDir: resolvedSessionsDir });
@@ -1125,6 +1136,7 @@ export function createExecutionTools({
             [turn]: {
               goal, title, host_conversation_id: hostId, timestamp, cwd: workdir, agent, cli: resolvedCli, tier: effectiveTier, model: targetModel,
               work_split: session.work_split, access: session.access,
+              ...(cuaEnabledForRun ? { cua: true } : {}),
               reasoning_effort: effort, codex_thread_id: res.threadId, run_id: args.run_id, ...boardTelemetry, ...runtimeMeta,
               context_tokens: res.contextTokens,
               elapsed_sec: res.elapsedSec,

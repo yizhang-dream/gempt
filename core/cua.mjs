@@ -89,8 +89,8 @@ function sanitizeStringMap(raw, keyRe, asciiOnly = false) {
 
 export function normalizeCuaConfig(raw) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const rawTransport = typeof src.transport === 'string' ? src.transport.trim().toLowerCase() : '';
-  const transport = CUA_TRANSPORTS.includes(rawTransport) ? rawTransport : DEFAULT_CUA.transport;
+  const hasExplicitTransport = src.transport !== undefined && src.transport !== null && String(src.transport).trim() !== '';
+  const transport = hasExplicitTransport ? String(src.transport).trim().toLowerCase() : DEFAULT_CUA.transport;
   const command = cleanText(src.command) ? src.command.trim() : DEFAULT_CUA.command;
   const args = isValidCuaArgs(src.args) ? src.args.map((item) => item.trim()) : [...DEFAULT_CUA.args];
   const env = sanitizeStringMap(src.env, ENV_KEY_RE, false);
@@ -120,17 +120,31 @@ export function getCuaConfig(cfg) {
   return normalizeCuaConfig(cfg?.cua);
 }
 
+export function redactCuaUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return { url: '', url_invalid: false };
+  const normalized = normalizeCuaUrl(rawUrl);
+  if (!normalized) return { url: '', url_invalid: true };
+  try {
+    const parsed = new URL(normalized);
+    return { url: `${parsed.origin}${parsed.pathname}`, url_invalid: false };
+  } catch {
+    return { url: '', url_invalid: true };
+  }
+}
+
 export function redactCuaConfig(raw) {
   const cua = normalizeCuaConfig(raw);
   const envKeys = Object.keys(cua.env);
   const headerKeys = Object.keys(cua.headers);
+  const { url, url_invalid } = redactCuaUrl(cua.url);
   return {
     enabled: cua.enabled,
     transport: cua.transport,
     command: cua.command,
-    args: [...cua.args],
+    args_count: cua.args.length,
     env_keys: envKeys,
-    url: cua.url,
+    url,
+    ...(url_invalid ? { url_invalid: true } : {}),
     header_keys: headerKeys,
     has_headers: headerKeys.length > 0,
     startup_timeout_sec: cua.startup_timeout_sec,
@@ -188,6 +202,15 @@ export function resolveCuaMcpServer(cfg, env = process.env, opts = /** @type {Re
     };
   }
 
+  if (!CUA_TRANSPORTS.includes(cua.transport)) {
+    return {
+      ok: false,
+      reason: 'invalid_transport',
+      error: `Invalid cua.transport '${cua.transport}'. Expected one of: ${CUA_TRANSPORTS.join(', ')}.`,
+      hint: 'Set cua.transport to "stdio" or "http" in ~/.config/gempt/config.json.',
+    };
+  }
+
   if (cua.transport === 'http') {
     const normalizedUrl = normalizeCuaUrl(cua.url);
     if (!normalizedUrl) {
@@ -211,7 +234,7 @@ export function resolveCuaMcpServer(cfg, env = process.env, opts = /** @type {Re
       server,
       summary: {
         transport: 'http',
-        url: normalizedUrl,
+        url: redactCuaUrl(normalizedUrl).url,
         header_keys: headerEntries.map(([k]) => k),
         startup_timeout_sec: cua.startup_timeout_sec,
         tool_timeout_sec: cua.tool_timeout_sec,
@@ -248,7 +271,7 @@ export function resolveCuaMcpServer(cfg, env = process.env, opts = /** @type {Re
     summary: {
       transport: 'stdio',
       command,
-      args: [...cua.args],
+      args_count: cua.args.length,
       env_keys: Object.keys(mergedEnv),
       startup_timeout_sec: cua.startup_timeout_sec,
       tool_timeout_sec: cua.tool_timeout_sec,
@@ -261,6 +284,7 @@ export function assertCuaDispatchAllowed({
   cfg,
   env = process.env,
   isReadOnly = false,
+  approvalPolicy,
   getExecutionConfig,
   getRunner,
   runError = (message, status) => Object.assign(new Error(message), { status }),
@@ -269,15 +293,31 @@ export function assertCuaDispatchAllowed({
   if (isReadOnly) {
     throw runError("cua=true requires writable access ('change'); it cannot be used with access='inspect' or sandbox='read-only'.", 400);
   }
+  const effectiveApproval = String(
+    approvalPolicy
+      ?? cfg?.routing_policy?.approval_policy
+      ?? cfg?.execution?.approval_policy
+      ?? cfg?.approval_policy
+      ?? 'auto',
+  ).trim().toLowerCase();
+  if (effectiveApproval === 'strict') {
+    throw runError(
+      "cua=true is not allowed when approval_policy='strict' because strict per-action approval cannot yet mediate CUA MCP tool calls. Use approval_policy='auto' or 'gate_destructive', or omit cua.",
+      400,
+    );
+  }
   const cuaCheck = resolveCuaMcpServer(cfg, env);
   if (!cuaCheck.ok) {
     throw runError(cuaCheck.hint ? `${cuaCheck.error} ${cuaCheck.hint}` : cuaCheck.error, 400);
   }
-  const explicitCli = String(args.cli || getExecutionConfig(cfg).default_cli || 'auto').trim().toLowerCase();
-  if (explicitCli !== 'auto') {
-    const explicitRunner = getRunner(explicitCli);
-    if (explicitRunner && !explicitRunner.capabilities?.cuaMcp) {
-      throw runError(`Execution CLI '${explicitRunner.label}' (${explicitCli}) does not support CUA MCP attachment (cua=true). Use cli='codex' or omit cua.`, 400);
+  if (getExecutionConfig && getRunner) {
+    const explicitCli = String(args.cli || getExecutionConfig(cfg).default_cli || 'auto').trim().toLowerCase();
+    if (explicitCli !== 'auto') {
+      const explicitRunner = getRunner(explicitCli);
+      if (explicitRunner && !explicitRunner.capabilities?.cuaMcp) {
+        throw runError(`Execution CLI '${explicitRunner.label}' (${explicitCli}) does not support CUA MCP attachment (cua=true). Use cli='codex' or omit cua.`, 400);
+      }
     }
   }
+  return cuaCheck;
 }

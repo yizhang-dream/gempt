@@ -1153,14 +1153,24 @@ export async function runDoctor({
     });
   } else {
     const resolvedCua = resolveCuaMcpServer(configData || {}, env, { platform, home });
-    if (cuaCfg.transport === 'http') {
+    if (!resolvedCua.ok && resolvedCua.reason === 'invalid_transport') {
+      checks.push({
+        id: 'cua',
+        title: 'CUA (cua-driver MCP)',
+        status: 'warn',
+        summary: `enabled · invalid cua.transport '${cuaCfg.transport}'`,
+        details: [`Transport: ${cuaCfg.transport}`],
+        hint: resolvedCua.hint,
+        data: { ...cuaRedacted, reason: resolvedCua.reason },
+      });
+    } else if (cuaCfg.transport === 'http') {
       if (!resolvedCua.ok) {
         checks.push({
           id: 'cua',
           title: 'CUA (cua-driver MCP)',
           status: 'warn',
           summary: 'enabled (http) · invalid or missing cua.url',
-          details: [`Transport: http`, `URL: ${cuaCfg.url || '(unset)'}`],
+          details: [`Transport: http`, `URL: ${cuaRedacted.url || (cuaRedacted.url_invalid ? '(invalid URL redacted)' : '(unset)')}`],
           hint: resolvedCua.hint,
           data: { ...cuaRedacted, reason: resolvedCua.reason },
         });
@@ -1202,7 +1212,7 @@ export async function runDoctor({
         details: [
           `Transport: stdio`,
           `Binary: ${resolvedCua.server.command}${cuaVer?.version ? ` (v${cuaVer.version})` : ''}`,
-          `Args: ${resolvedCua.summary.args.join(' ') || '(none)'}`,
+          `Args: ${resolvedCua.summary.args_count} configured`,
         ],
         ...(!verOk ? { hint: `Verify \`${resolvedCua.server.command} --version\` succeeds` } : {}),
         data: {

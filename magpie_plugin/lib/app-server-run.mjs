@@ -169,6 +169,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   }
   const messages = new Map();
   const commands = new Map();
+  const completedMcpCalls = new Set();
   const touched = new Set();
   const tools = new Map();
   const pendingApprovals = new Map();
@@ -179,6 +180,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   let usageFlush;
   let client;
   let acceptTurn = false;
+  let turnStarted = false;
   let observedTurnId;
   let terminal;
   let confirmResolve;
@@ -220,9 +222,16 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     } else if (entry.type === 'agentMessage') {
       observeMessage(entry.id, entry.text);
     } else if (entry.type === 'mcpToolCall') {
-      markProgress();
-      if (entry.status === 'completed' && !entry.error) {
-        progress.consecutive_failed_commands = 0;
+      const callKey = entry.id || null;
+      if (!callKey || !completedMcpCalls.has(callKey)) {
+        if (callKey) completedMcpCalls.add(callKey);
+        const failed = entry.status === 'failed' || Boolean(entry.error);
+        if (failed) {
+          progress.consecutive_failed_commands++;
+        } else if (entry.status === 'completed') {
+          progress.consecutive_failed_commands = 0;
+          markProgress();
+        }
       }
     } else if (entry.type === 'commandExecution' && Number.isInteger(entry.exitCode)
       && !Number.isInteger(commands.get(entry.id)?.exit_code)) {
@@ -585,7 +594,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
       case 'item/started':
       case 'item/completed':
         if (method === 'item/started' && params.item?.type === 'mcpToolCall') {
-          markProgress();
+          if (progress.consecutive_failed_commands === 0) markProgress();
           updateStallWarning();
         } else if (method === 'item/completed') observeItem(params.item);
         item(params.item);
@@ -616,7 +625,20 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   };
 
   function finishTurn(turn) {
-    for (const entry of turn.items || []) item(entry);
+    const beforeMcp = JSON.stringify(progress.last_mcp_tool ?? null);
+    const beforeTouched = touched.size;
+    const beforeCommands = commands.size;
+    let replayedProgressItem = false;
+    for (const entry of turn.items || []) {
+      item(entry);
+      if (entry?.type === 'mcpToolCall' || entry?.type === 'commandExecution' || entry?.type === 'fileChange') {
+        replayedProgressItem = true;
+      }
+    }
+    if (replayedProgressItem || JSON.stringify(progress.last_mcp_tool ?? null) !== beforeMcp
+        || touched.size !== beforeTouched || commands.size !== beforeCommands) {
+      save(true);
+    }
     if (turn.status === 'interrupted') throw new TurnInterrupted('Codex turn interrupted.');
     if (turn.status !== 'completed') throw new Error(turn.error?.message || `Codex turn ${turn.status}.`);
     const text = [...messages.values()].map((value) => value.trim()).filter(Boolean).join('\n\n');
@@ -688,7 +710,15 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     if (nativeFork) await onForkMode?.(record.fork_mode);
     if (!thread) {
       if (threadId) {
-        thread = await client.request('thread/resume', { ...inherited, threadId, excludeTurns: true }, deadline === null ? undefined : remaining());
+        try {
+          thread = await client.request('thread/resume', { ...inherited, threadId, excludeTurns: true }, deadline === null ? undefined : remaining());
+        } catch (resumeErr) {
+          if (resumeErr && typeof resumeErr === 'object'
+              && /no session found|session not found|thread not found/i.test(String(resumeErr.message || resumeErr))) {
+            resumeErr.resumeThreadMissing = true;
+          }
+          throw resumeErr;
+        }
       } else {
         usedFreshStart = true;
         thread = await client.request('thread/start', { ...startParams, dynamicTools, allowProviderModelFallback: false }, deadline === null ? undefined : remaining());
@@ -755,6 +785,7 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     // The short RPC timer can only fail startup before that proof arrives.
     const sandboxPolicy = { type: SANDBOX_TYPES[sandbox] };
     if (networkAccess && (sandbox === 'workspace-write' || sandbox === 'read-only')) sandboxPolicy.networkAccess = true;
+    turnStarted = true;
     const acknowledgement = client.request('turn/start', { threadId: progress.thread_id, input: textInput(prompt), model, effort,
       cwd, approvalPolicy, sandboxPolicy, ...(outputSchema && typeof outputSchema === 'object' ? { outputSchema } : {}) }, 15_000).then(({ turn }) => turn.id);
     try {
@@ -799,6 +830,9 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
     }
     throw Object.assign(recoveryError, { transportLost: true });
   } catch (err) {
+    if ((turnStarted || progress.turn_id || observedTurnId) && err && typeof err === 'object') {
+      err.turnStarted = true;
+    }
     clearInterval(poll);
     cancelTimeout?.();
     cancelTimeout = undefined;

@@ -17,9 +17,10 @@ import { runDoctor } from '../core/cli-doctor.mjs';
 import { handleTool, TOOLS } from '../core/mcp-server.mjs';
 import { codexRunner } from '../core/runners/codex.mjs';
 import { resolveRunnerId } from '../core/runners/registry.mjs';
-import { dispatchRun } from '../core/runs.mjs';
+import { dispatchRun, saveRun } from '../core/runs.mjs';
 import { runAppServer } from '../magpie_plugin/lib/app-server-run.mjs';
 import { updateSettings } from '../magpie_plugin/lib/backend.mjs';
+import { createExecutionTools } from '../magpie_plugin/lib/tools.mjs';
 import { serveAppServerSocket, threadFixture } from './app-server-fixture.mjs';
 
 function makeTmpDir(t, prefix = 'gempt-cua-') {
@@ -682,4 +683,382 @@ test('cli-doctor cua check skips when disabled and validates stdio/http when ena
   const checkHttpWarn = reportHttpWarn.checks.find((c) => c.id === 'cua');
   assert.equal(checkHttpWarn?.status, 'warn');
   assert.ok(checkHttpWarn.hint);
+
+  // 6) Explicit invalid transport -> warn with invalid_transport (never falls back to stdio)
+  writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    magpie: { base_url: 'http://127.0.0.1:3425' },
+    cua: { enabled: true, transport: 'streamable-http', args: ['mcp', '--token=DOCTOR_ARG_SECRET'] },
+  }));
+  const reportBadTransport = await runDoctor(commonDoctorOpts);
+  const checkBadTransport = reportBadTransport.checks.find((c) => c.id === 'cua');
+  assert.equal(checkBadTransport?.status, 'warn');
+  assert.equal(checkBadTransport.data.reason, 'invalid_transport');
+  assert.ok(!JSON.stringify(checkBadTransport).includes('DOCTOR_ARG_SECRET'));
+});
+
+test('Fix 2 & Fix 5: explicit invalid transport is rejected deterministically and redaction strips URL secrets and raw args', (t) => {
+  const root = makeTmpDir(t, 'gempt-cua-fix25-');
+  const fakeHome = join(root, 'home');
+  const cuaBin = makeFakeExecutable(join(fakeHome, '.local', 'bin'), 'cua-driver');
+
+  // Fix 2: explicit unknown transport is preserved in normalizeCuaConfig and rejected before binary discovery
+  const badCfg = normalizeCuaConfig({ enabled: true, transport: 'streamable-http', command: cuaBin });
+  assert.equal(badCfg.transport, 'streamable-http');
+  const badRes = resolveCuaMcpServer({ cua: badCfg }, { HOME: fakeHome, PATH: '' }, { platform: 'linux', home: fakeHome });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.reason, 'invalid_transport');
+  assert.match(badRes.error, /streamable-http/);
+
+  // Absent/empty transport still defaults cleanly to stdio
+  assert.equal(normalizeCuaConfig({ enabled: true }).transport, 'stdio');
+  assert.equal(normalizeCuaConfig({ enabled: true, transport: '' }).transport, 'stdio');
+
+  // Fix 5: redactCuaConfig strips query/hash, omits invalid/credentialed URLs, and hides raw args values
+  const redactedQuery = redactCuaConfig({
+    enabled: true,
+    transport: 'http',
+    url: 'https://cua.example.test:8443/mcp?api_key=QUERY_SECRET#frag_secret',
+    args: ['mcp', '--secret=ARG_SECRET_VALUE'],
+  });
+  assert.equal(redactedQuery.url, 'https://cua.example.test:8443/mcp');
+  assert.equal(redactedQuery.url_invalid, undefined);
+  assert.equal(redactedQuery.args_count, 2);
+  assert.equal(Object.hasOwn(redactedQuery, 'args'), false);
+  assert.ok(!JSON.stringify(redactedQuery).includes('QUERY_SECRET'));
+  assert.ok(!JSON.stringify(redactedQuery).includes('frag_secret'));
+  assert.ok(!JSON.stringify(redactedQuery).includes('ARG_SECRET_VALUE'));
+
+  const redactedCredUrl = redactCuaConfig({
+    enabled: true,
+    transport: 'http',
+    url: 'https://alice:TOP_SECRET_PASS@cua.example.test/mcp',
+  });
+  assert.equal(redactedCredUrl.url, '');
+  assert.equal(redactedCredUrl.url_invalid, true);
+  assert.ok(!JSON.stringify(redactedCredUrl).includes('TOP_SECRET_PASS'));
+
+  const httpResolved = resolveCuaMcpServer({
+    cua: {
+      enabled: true,
+      transport: 'http',
+      url: 'https://cua.example.test:8443/mcp?token=HTTP_QUERY_SECRET#hash',
+    },
+  }, { HOME: fakeHome });
+  assert.equal(httpResolved.ok, true);
+  assert.equal(httpResolved.summary.url, 'https://cua.example.test:8443/mcp');
+  assert.ok(!JSON.stringify(httpResolved.summary).includes('HTTP_QUERY_SECRET'));
+
+  const stdioResolved = resolveCuaMcpServer({
+    cua: { enabled: true, transport: 'stdio', command: cuaBin, args: ['mcp', '--token=STDIO_ARG_SECRET'] },
+  }, { HOME: fakeHome, PATH: '' }, { platform: 'linux', home: fakeHome });
+  assert.equal(stdioResolved.ok, true);
+  assert.equal(stdioResolved.summary.args_count, 2);
+  assert.equal(Object.hasOwn(stdioResolved.summary, 'args'), false);
+  assert.ok(!JSON.stringify(stdioResolved.summary).includes('STDIO_ARG_SECRET'));
+});
+
+test('Fix 3 & Fix 4: failed mcpToolCall triggers bounded stall interrupt, success resets counter, and finishTurn persists reconciled mcp status', async (t) => {
+  const root = makeTmpDir(t, 'gempt-cua-fix34-');
+  const configPath = join(root, 'settings', 'config.json');
+  const sessionsDir = join(root, 'sessions');
+  const gatewayUrl = 'http://127.0.0.1:3425';
+  mkdirSync(join(root, 'settings'), { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+  writeFileSync(configPath, JSON.stringify({ version: 1, magpie: { base_url: gatewayUrl } }));
+
+  let scenario = 'stall_fail';
+  let interrupts = 0;
+  const threads = threadFixture();
+  const server = createServer();
+  const sockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    serveAppServerSocket(req, socket, (msg, send) => {
+      if (!msg.method) return;
+      if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+      if (msg.method === 'initialized') return;
+      if (msg.method === 'thread/start') return send({ id: msg.id, result: threads(msg.method, msg.params) });
+      if (msg.method === 'turn/interrupt') {
+        interrupts++;
+        send({ id: msg.id, result: {} });
+        send({ method: 'turn/completed', params: { threadId: msg.params.threadId, turnId: msg.params.turnId, turn: { id: msg.params.turnId, status: 'interrupted', items: [] } } });
+        return;
+      }
+      if (msg.method === 'turn/start') {
+        const threadId = msg.params.threadId;
+        const turnId = `turn-${scenario}`;
+        send({ id: msg.id, result: { turn: { id: turnId } } });
+        send({ method: 'turn/started', params: { threadId, turnId } });
+        if (scenario === 'stall_fail') {
+          for (let i = 1; i <= 3; i++) {
+            send({ method: 'item/started', params: { threadId, turnId, item: { id: `f-${i}`, type: 'mcpToolCall', server: 'cua_driver', tool: 'click', arguments: {}, status: 'inProgress' } } });
+            send({ method: 'item/completed', params: { threadId, turnId, item: { id: `f-${i}`, type: 'mcpToolCall', server: 'cua_driver', tool: 'click', arguments: {}, status: 'failed', error: { message: 'boom' } } } });
+          }
+        } else if (scenario === 'reset_on_success') {
+          for (let i = 1; i <= 2; i++) {
+            send({ method: 'item/completed', params: { threadId, turnId, item: { id: `r-${i}`, type: 'mcpToolCall', server: 'cua_driver', tool: 'click', arguments: {}, status: 'failed', error: { message: 'transient' } } } });
+          }
+          send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'r-ok', type: 'mcpToolCall', server: 'cua_driver', tool: 'health_report', arguments: {}, status: 'completed', result: { content: [] }, error: null } } });
+          send({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [{ id: 'm-ok', type: 'agentMessage', text: 'recovered' }] } } });
+        } else if (scenario === 'reconcile_finish') {
+          // Only item/started was observed live; terminal completed mcpToolCall arrives ONLY inside turn/completed.turn.items
+          send({ method: 'item/started', params: { threadId, turnId, item: { id: 'rec-1', type: 'mcpToolCall', server: 'cua_driver', tool: 'health_report', arguments: {}, status: 'inProgress' } } });
+          send({
+            method: 'turn/completed',
+            params: {
+              threadId,
+              turnId,
+              turn: {
+                id: turnId,
+                status: 'completed',
+                items: [
+                  { id: 'rec-1', type: 'mcpToolCall', server: 'cua_driver', tool: 'health_report', arguments: {}, status: 'completed', result: { content: [] }, error: null },
+                  { id: 'm-rec', type: 'agentMessage', text: 'reconciled ok' },
+                ],
+              },
+            },
+          });
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+  const statePath = join(root, 'app-server.json');
+  writeFileSync(statePath, JSON.stringify({
+    status: 'running', ws_url: `ws://127.0.0.1:${port}`, auth_header: 'Authorization', auth_token: 'tok', gateway_url: gatewayUrl,
+  }));
+  const env = { ...process.env, GEMPT_APP_SERVER_STATE: statePath };
+  const makeRunFile = (id) => {
+    const dir = join(sessionsDir, 'runs', id);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'state.json');
+    writeFileSync(file, JSON.stringify({ run_id: id, session_id: `sess-${id.slice(0, 6)}`, state: 'running', access: 'change', cwd: root }));
+    return file;
+  };
+
+  // Fix 3a: 3 consecutive failed mcpToolCall items trigger RUN_STALLED auto-interrupt
+  scenario = 'stall_fail';
+  const failRunFile = makeRunFile('5'.repeat(32));
+  await assert.rejects(
+    () => runAppServer({
+      configPath, env, runFile: failRunFile, sessionId: 'sess-stall', onIdentity() {},
+      prompt: 'click', cwd: root, model: 'codex/gpt-6.2-sol', effort: 'low',
+      sandbox: 'workspace-write', approvalPolicy: 'never', gatewayUrl, timeoutSec: 10,
+      limits: { stall_consecutive_fails: 2, auto_interrupt_consecutive_fails: 3 },
+      sessionsDir, cua: true, extraMcpServers: { cua_driver: { command: '/bin/true', args: ['mcp'] } },
+    }),
+    (err) => err?.code === 'RUN_STALLED',
+  );
+  assert.equal(interrupts, 1);
+  const stalledState = JSON.parse(readFileSync(failRunFile, 'utf8'));
+  assert.equal(stalledState.progress.consecutive_failed_commands, 3);
+  assert.match(stalledState.progress.stall_warning, /3 consecutive failed/);
+
+  // Fix 3b: successful mcpToolCall resets consecutive_failed_commands to 0
+  scenario = 'reset_on_success';
+  const resetRunFile = makeRunFile('6'.repeat(32));
+  const resetRes = await runAppServer({
+    configPath, env, runFile: resetRunFile, sessionId: 'sess-reset', onIdentity() {},
+    prompt: 'recover', cwd: root, model: 'codex/gpt-6.2-sol', effort: 'low',
+    sandbox: 'workspace-write', approvalPolicy: 'never', gatewayUrl, timeoutSec: 10,
+    limits: { stall_consecutive_fails: 2, auto_interrupt_consecutive_fails: 3 },
+    sessionsDir, cua: true, extraMcpServers: { cua_driver: { command: '/bin/true', args: ['mcp'] } },
+  });
+  assert.equal(resetRes.text, 'recovered');
+  const resetState = JSON.parse(readFileSync(resetRunFile, 'utf8'));
+  assert.equal(resetState.progress.consecutive_failed_commands, 0);
+  assert.equal(resetState.progress.stall_warning, null);
+
+  // Fix 4: finishTurn persists reconciled terminal mcpToolCall status from turn.items
+  scenario = 'reconcile_finish';
+  const recRunFile = makeRunFile('7'.repeat(32));
+  const recRes = await runAppServer({
+    configPath, env, runFile: recRunFile, sessionId: 'sess-rec', onIdentity() {},
+    prompt: 'health', cwd: root, model: 'codex/gpt-6.2-sol', effort: 'low',
+    sandbox: 'workspace-write', approvalPolicy: 'never', gatewayUrl, timeoutSec: 10,
+    sessionsDir, cua: true, extraMcpServers: { cua_driver: { command: '/bin/true', args: ['mcp'] } },
+  });
+  assert.equal(recRes.text, 'reconciled ok');
+  const recState = JSON.parse(readFileSync(recRunFile, 'utf8'));
+  assert.deepEqual(recState.progress.last_mcp_tool, {
+    id: 'rec-1', server: 'cua_driver', tool: 'health_report', status: 'completed',
+  });
+});
+
+test('Fix 1 & Fix 6: no post-start resume replay, pre-turn missing thread still falls back, no cross-CUA resume/fork, and strict approval_policy blocks cua', async (t) => {
+  const root = makeTmpDir(t, 'gempt-cua-fix16-');
+  const workspace = join(root, 'repo');
+  const settingsDir = join(root, 'settings');
+  const sessionsDir = join(root, 'sessions');
+  const fakeBin = join(root, 'bin');
+  const configPath = join(settingsDir, 'config.json');
+  const gatewayUrl = 'http://127.0.0.1:3425';
+  for (const d of [workspace, settingsDir, sessionsDir, fakeBin]) mkdirSync(d, { recursive: true });
+
+  const cuaBin = makeFakeExecutable(fakeBin, 'cua-driver');
+  const codexFixtureSrc = fileURLToPath(new URL('./codex-cli-fixture.mjs', import.meta.url));
+  const fakeCodex = join(fakeBin, 'codex.mjs');
+  copyFileSync(codexFixtureSrc, fakeCodex);
+  chmodSync(fakeCodex, 0o755);
+
+  const seenMethods = [];
+  let behavior = 'ok';
+  const threads = threadFixture();
+  const server = createServer();
+  const sockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    serveAppServerSocket(req, socket, (msg, send) => {
+      if (!msg.method) return;
+      if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+      if (msg.method === 'initialized') return;
+      seenMethods.push({ method: msg.method, params: msg.params });
+      if (msg.method === 'thread/resume' && behavior === 'resume_missing') {
+        return send({ id: msg.id, error: { code: -32000, message: 'thread not found' } });
+      }
+      if (['thread/start', 'thread/resume', 'thread/fork'].includes(msg.method)) {
+        return send({ id: msg.id, result: threads(msg.method, msg.params) });
+      }
+      if (msg.method === 'turn/start') {
+        const threadId = msg.params.threadId;
+        const turnId = `turn-${seenMethods.length}`;
+        send({ id: msg.id, result: { turn: { id: turnId } } });
+        send({ method: 'turn/started', params: { threadId, turnId } });
+        if (behavior === 'post_start_session_not_found') {
+          send({
+            method: 'turn/completed',
+            params: { threadId, turnId, turn: { id: turnId, status: 'failed', error: { message: 'Session not found' }, items: [] } },
+          });
+        } else {
+          send({
+            method: 'turn/completed',
+            params: { threadId, turnId, turn: { id: turnId, status: 'completed', items: [{ id: `m-${seenMethods.length}`, type: 'agentMessage', text: 'ok' }] } },
+          });
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port;
+  const statePath = join(root, 'app-server.json');
+  writeFileSync(statePath, JSON.stringify({
+    status: 'running', ws_url: `ws://127.0.0.1:${port}`, auth_header: 'Authorization', auth_token: 'tok', gateway_url: gatewayUrl,
+  }));
+
+  const env = {
+    ...process.env,
+    GEMPT_CONFIG: configPath,
+    GEMPT_SESSIONS_DIR: sessionsDir,
+    GEMPT_APP_SERVER_STATE: statePath,
+    GEMPT_DISABLE_EXEC_POOL: '1',
+    DISPLAY: ':0',
+  };
+  const writeCfg = (approvalPolicy = 'auto') => writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    magpie: { base_url: gatewayUrl },
+    codex: { cli_path: fakeCodex, default_sandbox: 'workspace-write' },
+    execution: { default_cli: 'codex', cli_paths: { codex: fakeCodex } },
+    routing_policy: { work_split: 'copilot', default_tier: 'sonnet', approval_policy: approvalPolicy },
+    tiers: { sonnet: { consult_model: 'codex/gpt-6.2-sol', exec_model: 'codex/gpt-6.2-sol', reasoning_effort: 'low' } },
+    cua: { enabled: true, transport: 'stdio', command: cuaBin },
+  }));
+
+  const makeExecRun = (id) => {
+    const dir = join(sessionsDir, 'runs', id);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'state.json');
+    writeFileSync(file, JSON.stringify({ run_id: id, state: 'running', access: 'change', cwd: workspace }));
+    return file;
+  };
+  const markRunTerminal = (file, state = 'finished') => {
+    const cur = JSON.parse(readFileSync(file, 'utf8'));
+    saveRun(file, { ...cur, state, finished_at: new Date().toISOString() }, { sessionsDir });
+  };
+
+  // Fix 6b: strict approval_policy blocks cua=true at dispatchRun AND exec.execute; gate_destructive allows it
+  writeCfg('strict');
+  await assert.rejects(
+    () => dispatchRun({ goal: 'Click', cwd: workspace, access: 'change', cua: true, background: true }, { env, configPath, sessionsDir }),
+    /approval_policy='strict'/i,
+  );
+  const strictTools = createExecutionTools({ configPath, sessionsDir, execRunFile: makeExecRun('8'.repeat(32)), newExecSession: 'sess-strict', options: { exec: true }, env });
+  await assert.rejects(
+    () => strictTools.exec.execute({ goal: 'Click', cwd: workspace, access: 'change', cua: true, run_id: '8'.repeat(32) }),
+    /approval_policy='strict'/i,
+  );
+
+  // gate_destructive allows cua=true and seeds a CUA session
+  writeCfg('gate_destructive');
+  seenMethods.length = 0;
+  behavior = 'ok';
+  const seedRunFile = makeExecRun('9'.repeat(32));
+  const seedTools = createExecutionTools({ configPath, sessionsDir, execRunFile: seedRunFile, newExecSession: 'sess-cua-seed', options: { exec: true }, env });
+  const seedRes = await seedTools.exec.execute({ goal: 'Seed CUA turn', cwd: workspace, access: 'change', cua: true, run_id: '9'.repeat(32) });
+  markRunTerminal(seedRunFile, 'finished');
+  assert.equal(seedRes.session_id, 'sess-cua-seed');
+  assert.equal(JSON.parse(readFileSync(join(sessionsDir, 'sess-cua-seed.json'), 'utf8')).cua, true);
+
+  // Fix 1a: Resumed CUA turn that fails AFTER turn/started with "Session not found" must NOT replay on a fresh thread
+  seenMethods.length = 0;
+  behavior = 'post_start_session_not_found';
+  const noReplayRunFile = makeExecRun('a'.repeat(32));
+  const noReplayTools = createExecutionTools({ configPath, sessionsDir, execRunFile: noReplayRunFile, newExecSession: 'sess-unused', options: { exec: true }, env });
+  await assert.rejects(
+    () => noReplayTools.exec.execute({ goal: 'Click once', cwd: workspace, access: 'change', cua: true, session_id: 'sess-cua-seed', run_id: 'a'.repeat(32) }),
+    /Session not found/i,
+  );
+  markRunTerminal(noReplayRunFile, 'failed');
+  assert.deepEqual(seenMethods.map((m) => m.method), ['thread/resume', 'turn/start'], 'must NOT fall back to thread/start after turn/start ran');
+
+  // Fix 1b: Pre-turn thread/resume "thread not found" DOES still fall back to fresh thread/start
+  seenMethods.length = 0;
+  behavior = 'resume_missing';
+  const fallbackRunFile = makeExecRun('b'.repeat(32));
+  const fallbackTools = createExecutionTools({ configPath, sessionsDir, execRunFile: fallbackRunFile, newExecSession: 'sess-unused', options: { exec: true }, env });
+  const fbRes = await fallbackTools.exec.execute({ goal: 'Recover missing thread', cwd: workspace, access: 'change', cua: true, session_id: 'sess-cua-seed', run_id: 'b'.repeat(32) });
+  markRunTerminal(fallbackRunFile, 'finished');
+  assert.match(fbRes.text, /ok/);
+  assert.deepEqual(seenMethods.map((m) => m.method), ['thread/resume', 'thread/start', 'turn/start']);
+
+  // Fix 6a (explicit resume): Non-CUA follow-up on the CUA session_id must NOT resume the CUA thread -> forces fresh thread/start with NO cua_driver
+  seenMethods.length = 0;
+  behavior = 'ok';
+  const crossRunFile = makeExecRun('c'.repeat(32));
+  const crossTools = createExecutionTools({ configPath, sessionsDir, execRunFile: crossRunFile, newExecSession: 'sess-unused', options: { exec: true }, env });
+  await crossTools.exec.execute({ goal: 'Plain coding follow-up', cwd: workspace, access: 'change', cua: false, session_id: 'sess-cua-seed', run_id: 'c'.repeat(32) });
+  markRunTerminal(crossRunFile, 'finished');
+  assert.deepEqual(seenMethods.map((m) => m.method), ['thread/start', 'turn/start']);
+  assert.equal(seenMethods[0].params.config, undefined, 'fresh non-CUA thread must NOT attach cua_driver');
+  assert.equal(JSON.parse(readFileSync(join(sessionsDir, 'sess-cua-seed.json'), 'utf8')).cua, undefined);
+
+  // Fix 6a (native fork): Forking from a CUA source into a non-CUA run must NOT call thread/fork -> forces fresh thread/start
+  seenMethods.length = 0;
+  behavior = 'ok';
+  const forkCrossRunFile = makeExecRun('d'.repeat(32));
+  const forkCrossTools = createExecutionTools({
+    configPath, sessionsDir, execRunFile: forkCrossRunFile, newExecSession: 'sess-fork-cross', options: { exec: true }, env,
+    swarmFork: {
+      autoWarmFork: true,
+      source: { cli: 'codex', model: 'codex/gpt-6.2-sol', id: seedRes.codex_thread_id, native_session_id: seedRes.codex_thread_id, cua: true, runtime_capabilities: { fork: true } },
+    },
+  });
+  await forkCrossTools.exec.execute({ goal: 'Non-CUA forked task', cwd: workspace, access: 'change', cua: false, run_id: 'd'.repeat(32) });
+  markRunTerminal(forkCrossRunFile, 'finished');
+  assert.deepEqual(seenMethods.map((m) => m.method), ['thread/start', 'turn/start']);
+  assert.equal(seenMethods[0].params.config, undefined);
 });

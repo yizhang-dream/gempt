@@ -749,6 +749,7 @@ export function buildAutoWarmFork(prior, candidate) {
       id: forkId,
       native_session_id: forkId,
       runtime_capabilities: { fork: true },
+      ...(prior.cua === true || candidate?.cua === true ? { cua: true } : {}),
       ...(prior.cli === 'codex' ? { dynamic_board_tools: prior.codex_dynamic_board_tools === true } : {}),
     },
     parentRunId: candidate.run_id,
