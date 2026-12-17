@@ -48,9 +48,9 @@ const execFileAsync = promisify(execFile);
 const hookPath = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
 const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 
-test('MCP schema prefix preserves the e553019 contract and fits its byte budget', () => {
+test('MCP schema prefix supports direct model selection and fits its byte budget', () => {
   const contract = JSON.stringify(TOOLS.slice(0, 5), (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
-  assert.equal(createHash('sha256').update(contract).digest('hex'), '4aeb89a4ea0e152fba59cfa7b93e02dd30ff4583910c096ae44be215ff5485de');
+  assert.equal(createHash('sha256').update(contract).digest('hex'), '2a5767cf3a96db7f35f0906d350fc03bd9ce73dcc943066519e17c7c5af8c54d');
   const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
   for (const { name, description } of TOOLS) {
@@ -4558,6 +4558,8 @@ test('six work splits enforce workspace, native helper and dispatch topology per
     const guide = start.injectSteps[0].systemMessage.systemMessage;
     assert.match(guide, expected);
     if (profile !== 'autopilot') assert.doesNotMatch(guide, /GPT lead/);
+    if (profile === 'autopilot') assert.doesNotMatch(guide, /gpt_swarm/);
+    if (profile === 'balanced') assert.match(guide, /gpt_swarm\(action="models"/);
   }
 });
 

@@ -6,6 +6,8 @@ import { readJsonSafe, resolveConfigPath, resolveSessionsDir } from '../magpie_p
 import { MCP_SYNC_CONSULT_WAIT_SEC } from '../magpie_plugin/lib/routing.mjs';
 import { generateSessionId, loadSession } from '../magpie_plugin/lib/tools/session.mjs';
 import { outputTokensPerSec } from './token-usage.mjs';
+import { validateConsultSelection } from './consensus.mjs';
+import { validateExplicitModel } from './magpie.mjs';
 import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
 import { readDispatchContext, readHostContext } from './host-context.mjs';
 import { resolveDispatchHost } from './runs-io.mjs';
@@ -291,6 +293,8 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     return textResult(board);
   }
   if (!['gpt_run', 'gpt_ask'].includes(name)) throw new Error(`Unknown tool: ${name}`);
+  if (name === 'gpt_ask') validateConsultSelection(args);
+  validateExplicitModel(args.model);
   const cwd = options.root && (args.cwd == null || typeof args.cwd === 'string')
     ? resolve(options.root, args.cwd?.trim() || '.') : typeof args.cwd === 'string' ? args.cwd.trim() : args.cwd;
   const sessionId = String(args.session_id || '').trim();
@@ -304,6 +308,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     const prior = sessionId ? readJsonSafe(join(options.sessionsDir, `${validateSessionId(sessionId)}.json`)) : null;
     const { context, hostId, policyHost } = resolveDispatchHost(options.configPath, { ...args, cwd }, prior);
     const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
+    validateExplicitModel(args.model, cfg);
     const mode = getWorkSplit(cfg);
     const policyCheck = checkWorkSplitDispatch(mode, name, args, { bypass: workSplitBypass(options.configPath, policyHost, mode) });
     if (!policyCheck.allowed) throw new Error(policyCheck.reason);
@@ -314,7 +319,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     if (!cwd && args.file_paths != null) throw new Error('cwd is required when providing file_paths.');
     const consultSessionId = sessionId || generateSessionId('consult');
     const controller = new AbortController();
-    const execute = () => consult.execute({ goal, tier: args.tier, cwd, file_paths: args.file_paths, max_output_tokens: args.max_output_tokens,
+    const execute = () => consult.execute({ goal, model: args.model, tier: args.tier, cwd, file_paths: args.file_paths, max_output_tokens: args.max_output_tokens,
       ...(args.effort ? { reasoning_effort: args.effort } : {}),
       ...(args.mode ? { mode: args.mode } : {}),
       ...(Array.isArray(args.models) && args.models.length ? { models: args.models } : {}),
@@ -331,7 +336,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     inFlightConsults.set(consultSessionId, entry);
     const background = runConsult().then((res) => {
       const payload = {
-        session_id: res.session_id, model: res.served_model, tier: res.tier, reasoning_effort: res.reasoning_effort,
+        session_id: res.session_id, model: res.served_model || res.model, tier: res.tier, reasoning_effort: res.reasoning_effort,
         ...(res.tokens_per_sec != null ? { tokens_per_sec: res.tokens_per_sec } : {}),
         text: res.text, warnings: res.warnings,
       };
@@ -385,7 +390,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     throw new Error('wait_sec must be a finite number between 0 and 10.');
   }
   const waitSec = args.wait_sec ?? (Number.isFinite(syncBudget) && syncBudget > 0 ? Math.min(syncBudget, 10) : 0);
-  const res = await dispatchRun({ goal, cwd, access, workspace: args.workspace, title: args.title, tier: args.tier,
+  const res = await dispatchRun({ goal, cwd, access, model: args.model, workspace: args.workspace, title: args.title, tier: args.tier,
     ...(args.cli ? { cli: args.cli } : {}),
     ...(args.effort ? { reasoning_effort: args.effort } : {}),
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
@@ -408,6 +413,7 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
       ...(res.gpt_lead && { swarm_id: res.swarm_id, root_run_id: res.root_run_id, actor: res.actor }),
       execution_timeout_sec: res.execution_timeout_sec, deadline: res.deadline,
       ...(res.cli ? { cli: res.cli } : {}),
+      ...(res.model ? { model: res.model } : {}),
       text: `Run ${res.run_id} started. Execute \`${wait}\` via run_command(WaitMsBeforeAsync=500) for zero-poll wakeup.`,
       ...(res.worktree_path ? { worktree_path: res.worktree_path } : {}),
     }, launcherResult(false));

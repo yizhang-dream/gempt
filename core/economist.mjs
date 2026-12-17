@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import {
-  DEFAULT_UTILITY, EFFORT_RANK, getEconomistConfig, isCodexModelId, isPairingModelId,
+  getEconomistConfig, isCodexModelId, isPairingModelId,
 } from './config.mjs';
 import {
   DEFAULT_MAX_PACKET_BYTES,
@@ -9,15 +9,13 @@ import {
   renderHandoffPacketPrompt,
   validateHandoffPacket,
 } from './handoff-packet.mjs';
-import { resolveExcludedTokens, resolveMagpieApiKey, defaultGatewayFromEnv } from './magpie.mjs';
+import { resolveExcludedTokens } from './magpie.mjs';
 import { estimateWeightedTokensUsd, modelUnitWeight } from './pricing.mjs';
 import { getSharedBreaker, isAccountLevelQuotaError, modelBreakerKey, sharesSubscriptionQuotaPool } from './runners/circuit-breaker.mjs';
 import { nativeSessionId, preferredRunnerForModel, runtimeCapabilities } from './runners/registry.mjs';
 import { estimateSessionContextTokens, evaluateSessionLifecycle } from './runs-io.mjs';
 import { normalizeUsage, cacheHitRatio } from './token-usage.mjs';
 import { samePath } from './worktrees.mjs';
-import { classifyTaskEffort, isAstraModel, resolveModelEffortProfile } from '../magpie_plugin/lib/routing.mjs';
-import { callChat, callResponses } from '../magpie_plugin/lib/tools/gateway.mjs';
 
 const BETA_OUT = 5.0;
 const BASE_OUTPUT_TOKENS = 2000;
@@ -419,7 +417,8 @@ export function checkForkCompatibility(prior, candidate, target, { warmTtlMs, ha
 function resolveQuotaFailoverCandidate({ baseModel, baseTier, target, cfg, sharedBreaker, explicitModel }) {
   if (explicitModel || !baseModel || !sharedBreaker?.isOpen?.(modelBreakerKey(baseModel))) return null;
   const baseSnap = sharedBreaker.snapshot?.(modelBreakerKey(baseModel));
-  const isAccountQuotaOpen = Boolean(baseSnap?.reason === 'quota_limit' && isAccountLevelQuotaError(baseSnap?.lastError));
+  if (baseSnap?.reason !== 'quota_limit') return null;
+  const isAccountQuotaOpen = isAccountLevelQuotaError(baseSnap.lastError);
   const excluded = resolveExcludedTokens(cfg || {});
   const defaultCli = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase();
   const tierFallbacks = Array.isArray(cfg?.tiers?.[baseTier]?.fallback_models) ? cfg.tiers[baseTier].fallback_models : [];
@@ -438,13 +437,12 @@ function resolveQuotaFailoverCandidate({ baseModel, baseTier, target, cfg, share
     if (defaultCli === 'codex' && !isCodexModelId(clean)) continue;
     const toCli = preferredRunnerForModel(clean) || target?.cli || 'codex';
     if (defaultCli !== 'auto' && toCli !== defaultCli) continue;
-    const toTier = clean === sonnetModel && sonnetModel !== baseModel ? 'sonnet' : baseTier;
     return {
       from_model: baseModel,
       to_model: clean,
       from_cli: target?.cli || preferredRunnerForModel(baseModel) || 'codex',
       to_cli: toCli,
-      to_tier: toTier,
+      to_tier: baseTier,
       reason: 'quota_breaker_failover',
     };
   }
@@ -469,7 +467,7 @@ function buildPortableHandoffRecommendation({
 
   let packet = null;
   let validation = null;
-  if (sessionsDir) {
+  if (sessionsDir && (hasDiskCwd || sessionId || swarmId)) {
     const loaded = loadLatestHandoffPacket(sessionsDir, {
       ...(hasDiskCwd ? { cwd: handoffCwd } : {}),
       ...(sessionId ? { sessionId } : {}),
@@ -485,6 +483,7 @@ function buildPortableHandoffRecommendation({
     }
   }
 
+  if (!packet && !prior && !candidate) return null;
   if (!packet) {
     const turns = Array.isArray(prior?.turns) ? prior.turns : [];
     const goals = turns.map((t) => extractUserGoalText(t)).filter(Boolean);
@@ -574,279 +573,9 @@ function buildPortableHandoffRecommendation({
   };
 }
 
-function clampEffortForModel(modelId, desiredEffort, modelProfiles = null) {
-  let eff = String(desiredEffort || 'medium').trim().toLowerCase();
-  if (!Object.hasOwn(EFFORT_RANK, eff)) eff = 'medium';
-  const profile = resolveModelEffortProfile(modelId, modelProfiles);
-  if (profile?.min && EFFORT_RANK[eff] < EFFORT_RANK[profile.min]) eff = profile.min;
-  if (profile?.max && EFFORT_RANK[eff] > EFFORT_RANK[profile.max]) eff = profile.max;
-  if (isAstraModel(modelId) && EFFORT_RANK[eff] < EFFORT_RANK.medium) eff = 'medium';
-  return eff;
-}
-
-function selectCheaperFreshCandidate({
-  baseModel,
-  baseEffort,
-  baseTier,
-  target,
-  cfg,
-  goal,
-  context,
-  constraints,
-  access,
-  fileCount,
-  deltaNew,
-  hasWarmCard,
-  warmPriorTokens = 0,
-  classifierHint,
-  sharedBreaker,
-  budgetPressure = false,
-}) {
-  const modelProfiles = cfg?.routing_policy?.model_effort_profiles;
-  const taskEffort = classifyTaskEffort({
-    tier: baseTier,
-    tierDefaultEffort: baseEffort,
-    modelId: baseModel,
-    goal,
-    context,
-    constraints,
-    access,
-    fileCount,
-    modelProfiles,
-  });
-
-  const lowComplexity = budgetPressure
-    || classifierHint?.complexity === 'low'
-    || (classifierHint?.complexity !== 'high' && (
-      String(access || '').trim().toLowerCase() === 'inspect'
-      || taskEffort.score <= 2
-      || taskEffort.effort === 'low'
-    ));
-
-  const freshCost = (modelId, effort) => {
-    const cm = modelUnitCost(modelId);
-    const ee = effortMultiplier(effort);
-    const pReexplore = (hasWarmCard
-      ? 2000
-      : (warmPriorTokens > 0 ? Math.max(6000, Math.round(warmPriorTokens * 0.25)) : 6000)) * cm;
-    return cm * ee * (K_BASE_FRESH + deltaNew + BETA_OUT * BASE_OUTPUT_TOKENS) + pReexplore;
-  };
-
-  const baselineCost = freshCost(baseModel, baseEffort);
-  if (!lowComplexity) {
-    return {
-      model: baseModel,
-      effort: baseEffort,
-      tier: baseTier,
-      cost: baselineCost,
-      baselineCost,
-      downgraded: false,
-      reason: 'complexity_requires_baseline',
-    };
-  }
-
-  const excluded = resolveExcludedTokens(cfg || {});
-  const defaultCli = String(cfg?.execution?.default_cli || 'auto').trim().toLowerCase();
-  const targetCli = String(target?.cli || '').trim().toLowerCase();
-  const sonnetModel = String(cfg?.tiers?.sonnet?.exec_model || cfg?.tiers?.sonnet?.consult_model || '').trim();
-  const rawModels = [
-    baseModel,
-    ...(Array.isArray(target?.fallbackModels) ? target.fallbackModels : []),
-    sonnetModel,
-  ];
-  const seen = new Set();
-  const candidateModels = [];
-  for (const m of rawModels) {
-    const clean = String(m || '').trim();
-    if (!clean || seen.has(clean) || !isPairingModelId(clean)) continue;
-    if (excluded.some((tok) => clean.toLowerCase().includes(tok))) continue;
-    if (sharedBreaker?.isOpen?.(modelBreakerKey(clean))) continue;
-    if (defaultCli === 'codex' && clean !== baseModel && !isCodexModelId(clean)) continue;
-    if (clean !== baseModel && targetCli && targetCli !== 'auto' && defaultCli !== 'auto' && preferredRunnerForModel(clean) !== targetCli) continue;
-    seen.add(clean);
-    candidateModels.push(clean);
-  }
-
-  const desiredEffort = (budgetPressure || taskEffort.score <= 0 || String(access || '').toLowerCase() === 'inspect' || classifierHint?.complexity === 'low')
-    ? 'low'
-    : 'medium';
-
-  let best = {
-    model: baseModel,
-    effort: baseEffort,
-    tier: baseTier,
-    cost: baselineCost,
-    baselineCost,
-    downgraded: false,
-    reason: 'fresh_baseline',
-  };
-
-  for (const candModel of candidateModels) {
-    let candEffort = clampEffortForModel(candModel, desiredEffort, modelProfiles);
-    if (EFFORT_RANK[candEffort] > EFFORT_RANK[baseEffort]) {
-      candEffort = clampEffortForModel(candModel, baseEffort, modelProfiles);
-    }
-    const cost = freshCost(candModel, candEffort);
-    if (cost + 1e-6 < best.cost) {
-      const candTier = candModel === sonnetModel && sonnetModel !== baseModel ? 'sonnet' : baseTier;
-      best = {
-        model: candModel,
-        effort: candEffort,
-        tier: candTier,
-        cost,
-        baselineCost,
-        downgraded: candModel !== baseModel || candEffort !== baseEffort,
-        reason: budgetPressure
-          ? (candModel !== baseModel ? 'budget_pressure_cheaper_model_and_effort' : 'budget_pressure_lower_effort')
-          : (candModel !== baseModel ? 'fresh_cheaper_model_and_effort' : 'fresh_lower_effort'),
-      };
-    }
-  }
-
-  return best;
-}
-
-function parseClassifierJson(raw) {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw;
-  }
-  const text = typeof raw === 'string' ? raw.trim() : '';
-  if (!text) return null;
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = (fenced?.[1] || text).trim();
-  try {
-    const parsed = JSON.parse(candidate);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    const braceMatch = candidate.match(/\{[\s\S]*\}/);
-    if (!braceMatch) return null;
-    try {
-      const parsed = JSON.parse(braceMatch[0]);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-}
-
-export async function classifyWithUtilityModel(input = /** @type {Record<string, any>} */ ({}), deps = /** @type {Record<string, any>} */ ({})) {
-  const cfg = input?.cfg || {};
-  const ecoCfg = getEconomistConfig(cfg);
-  const enabled = cfg?.utility?.use_as_classifier === true;
-  if (!enabled || ecoCfg.enabled === false || ecoCfg.mode === 'off'
-      || input?.explicitModel || input?.explicitTier || input?.explicitFamily || input?.explicitEffort) {
-    return {
-      enabled,
-      used: false,
-      fallback: false,
-      model: enabled ? String(cfg?.utility?.model || DEFAULT_UTILITY.model) : null,
-      latency_ms: null,
-      hint: null,
-    };
-  }
-
-  const model = String(cfg?.utility?.model || DEFAULT_UTILITY.model).trim() || DEFAULT_UTILITY.model;
-  const timeoutMs = ecoCfg.classifier_timeout_ms || 3000;
-  const apiMode = String(cfg?.utility?.api_mode || DEFAULT_UTILITY.api_mode || 'chat').trim().toLowerCase();
-  const prompt = [
-    'Classify this delegated software engineering task and reply with STRICT JSON only:',
-    '{"complexity":"low|medium|high","route_hint":"continue|fork|compact|fresh","suggested_tier":"sonnet|opus|fable"}',
-    `access=${input?.access || 'change'}`,
-    `workspace=${input?.workspace || 'inherit'}`,
-    `file_count=${Number(input?.fileCount) || 0}`,
-    `goal=${fitBytes(String(input?.goal || '').trim(), 600)}`,
-    input?.context ? `context=${fitBytes(String(input.context).trim(), 400)}` : '',
-  ].filter(Boolean).join('\n');
-
-  const messages = [{ role: 'user', content: prompt }];
-  const t0 = Date.now();
-  const ac = new AbortController();
-  let timer;
-  try {
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        ac.abort(new Error(`Classifier timed out after ${timeoutMs}ms`));
-        reject(new Error(`Classifier timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    });
-
-    const invoke = async () => {
-      if (typeof deps?.classifierImpl === 'function') {
-        return deps.classifierImpl({
-          model,
-          prompt,
-          messages,
-          timeoutMs,
-          apiMode,
-          cfg,
-          signal: ac.signal,
-        });
-      }
-      const baseUrl = String(cfg?.magpie?.base_url || defaultGatewayFromEnv()).replace(/\/+$/, '');
-      const apiKey = resolveMagpieApiKey({ magpie: { ...cfg?.magpie, base_url: baseUrl } }, baseUrl);
-      const caller = apiMode === 'responses'
-        ? (deps?.callResponses || callResponses)
-        : (deps?.callChat || callChat);
-      const res = await caller({
-        baseUrl,
-        apiKey,
-        model,
-        messages,
-        reasoningEffort: String(cfg?.utility?.reasoning_effort || 'low'),
-        instructions: 'Output a single valid JSON object and nothing else.',
-        maxOutputTokens: 128,
-        timeoutSec: timeoutMs / 1000,
-        signal: ac.signal,
-      });
-      return res?.text ?? res;
-    };
-
-    const raw = await Promise.race([invoke(), timeoutPromise]);
-    const latencyMs = Date.now() - t0;
-    const parsed = parseClassifierJson(raw);
-    const complexity = typeof parsed?.complexity === 'string' ? parsed.complexity.trim().toLowerCase() : '';
-    const routeHint = typeof parsed?.route_hint === 'string' ? parsed.route_hint.trim().toLowerCase() : '';
-    const suggestedTier = typeof parsed?.suggested_tier === 'string' ? parsed.suggested_tier.trim().toLowerCase() : '';
-
-    if (!['low', 'medium', 'high'].includes(complexity)
-        || !['continue', 'fork', 'compact', 'fresh'].includes(routeHint)) {
-      return {
-        enabled: true,
-        used: false,
-        fallback: true,
-        model,
-        latency_ms: latencyMs,
-        hint: null,
-        error: 'Invalid classifier JSON payload.',
-      };
-    }
-
-    const hint = {
-      complexity,
-      route_hint: routeHint,
-      ...(['sonnet', 'opus', 'fable'].includes(suggestedTier) ? { suggested_tier: suggestedTier } : {}),
-    };
-    return {
-      enabled: true,
-      used: true,
-      fallback: false,
-      model,
-      latency_ms: latencyMs,
-      hint,
-    };
-  } catch (err) {
-    return {
-      enabled: true,
-      used: false,
-      fallback: true,
-      model,
-      latency_ms: Date.now() - t0,
-      hint: null,
-      error: String(err?.message || err),
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+// Compatibility for older callers and telemetry. Session scoring is entirely local.
+export async function classifyWithUtilityModel() {
+  return { enabled: false, used: false, fallback: false, model: null, latency_ms: null, hint: null };
 }
 
 export function scoreEconomistActions(input = /** @type {Record<string, any>} */ ({})) {
@@ -855,7 +584,6 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     context = '',
     constraints = '',
     cwd = '',
-    access = 'change',
     workspace = 'inherit',
     workSplit = 'balanced',
     allowUpgrade = true,
@@ -864,7 +592,6 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     explicitTier = false,
     explicitFamily = false,
     explicitModel = false,
-    explicitEffort = false,
     fileCount = 0,
     target = null,
     candidates = [],
@@ -874,10 +601,7 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     nowMs = Date.now(),
     hasWarmCard = false,
     sharedBreaker = null,
-    classifierHint = null,
-    budgetPressure = false,
   } = input;
-  const underBudgetPressure = Boolean(budgetPressure || input.budget_pressure);
 
   const ecoCfg = getEconomistConfig(cfg);
   const warmTtlMs = ecoCfg.warm_ttl_sec * 1000;
@@ -885,11 +609,13 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
   const hardContextLimit = ecoCfg.hard_context_limit;
   const alphaCache = ecoCfg.cache_read_discount;
 
-  const modelProfiles = cfg?.routing_policy?.model_effort_profiles;
-  const baseModel = String(target?.execModel || target?.model || cfg?.tiers?.sonnet?.exec_model || cfg?.tiers?.sonnet?.consult_model || 'codex/gpt-6.2-sol').trim();
-  const rawBaseEffort = String(target?.effort || 'medium').trim().toLowerCase() || 'medium';
-  const baseEffort = clampEffortForModel(baseModel, rawBaseEffort, modelProfiles);
-  const baseTier = String(target?.tier || cfg?.routing_policy?.default_tier || 'sonnet').trim().toLowerCase() || 'sonnet';
+  const baseTier = String(target?.tier || (typeof explicitTier === 'string' && explicitTier)
+    || cfg?.routing_policy?.default_tier || 'sonnet').trim().toLowerCase();
+  const tierConfig = cfg?.tiers?.[baseTier];
+  const baseModel = String(target?.execModel || target?.model || (typeof explicitModel === 'string' && explicitModel)
+    || tierConfig?.exec_model || tierConfig?.consult_model || 'codex/gpt-6.2-sol').trim();
+  const baseEffort = String(target?.effort || (typeof input.explicitEffort === 'string' && input.explicitEffort)
+    || tierConfig?.reasoning_effort || 'medium').trim().toLowerCase();
 
   const cm = modelUnitCost(baseModel);
   const ee = effortMultiplier(baseEffort);
@@ -944,8 +670,10 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     target,
     cfg,
     sharedBreaker,
-    explicitModel,
+    explicitModel: explicitModel || explicitFamily || explicitTier || input.explicitEffort,
   });
+  // A pinned or unavailable fallback must not turn warm reuse into a quota handoff.
+  const lifecycleBreaker = quotaFailover ? sharedBreaker : null;
   let crossRuntimeSignal = quotaFailover
     ? {
         reason: 'quota_breaker_failover',
@@ -981,7 +709,7 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     continuePriorTokens = kPrior;
   } else if (latestCandidate && latestCandidate.state === 'finished') {
     const compat = checkWarmCompatibility(latestPrior, latestCandidate, target, {
-      workspace, workSplit, allowUpgrade, warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker,
+      workspace, workSplit, allowUpgrade, warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker: lifecycleBreaker,
     });
     if (compat.ok) {
       const hHot = extractPriorCacheHitRatio(latestPrior, latestCandidate);
@@ -1032,11 +760,11 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
   } else if (!explicitSessionId && latestCandidate) {
     let picked = latestCandidate;
     let pickedPrior = latestPrior;
-    let compat = checkForkCompatibility(pickedPrior, picked, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker });
+    let compat = checkForkCompatibility(pickedPrior, picked, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker: lifecycleBreaker });
 
     // If latest failed/interrupted has no checkpoint, fall back to latest clean finished checkpoint if available
     if (!compat.ok && picked.state !== 'finished' && latestFinished) {
-      const cleanCompat = checkForkCompatibility(finishedPrior, latestFinished, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker });
+      const cleanCompat = checkForkCompatibility(finishedPrior, latestFinished, target, { warmTtlMs, hardContextLimit, sessionsDir, nowMs, sharedBreaker: lifecycleBreaker });
       if (cleanCompat.ok) {
         picked = latestFinished;
         pickedPrior = finishedPrior;
@@ -1103,7 +831,7 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     });
     if (portableHandoff && !forkCandidateMeta.feasible) {
       const handoffModel = crossRuntimeSignal.to_model || baseModel;
-      const handoffEffort = clampEffortForModel(handoffModel, baseEffort, modelProfiles);
+      const handoffEffort = baseEffort;
       const cmTarget = modelUnitCost(handoffModel);
       const eeTarget = effortMultiplier(handoffEffort);
       const kPacket = Math.min(2000, Math.max(400, Math.ceil(Buffer.byteLength(portableHandoff.prompt, 'utf8') / 4)));
@@ -1165,58 +893,25 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     }
   }
 
-  // 4. Evaluate `fresh` (with optional cheaper model/effort tuning)
-  const scopedEffortSource = cfg?.scope_meta?.sources?.['routing_policy.mcp_effort'];
-  const hasScopedEffortPin = scopedEffortSource === 'conversation' || scopedEffortSource === 'profile'
-    || cfg?.routing_policy?.auto_effort === false;
+  // Compare the cost of starting over on the resolved route. Only quota can change the model.
   const warmContinueActive = continueCandidate.feasible && continuePriorTokens <= compactThreshold;
   const warmPriorTokens = warmContinueActive
     ? continuePriorTokens
     : (compactCandidateMeta.feasible ? compactPriorTokens : 0);
-  const allowTuning = !explicitModel && !explicitTier && !explicitFamily && !explicitEffort
-    && !explicitSessionId && !hasScopedEffortPin && !warmContinueActive;
-  const freshBaseModel = quotaFailover ? quotaFailover.to_model : baseModel;
-  const freshBaseEffort = quotaFailover ? clampEffortForModel(quotaFailover.to_model, baseEffort, modelProfiles) : baseEffort;
-  const freshBaseTier = quotaFailover ? quotaFailover.to_tier : baseTier;
-  const freshEval = allowTuning
-    ? selectCheaperFreshCandidate({
-        baseModel: freshBaseModel, baseEffort: freshBaseEffort, baseTier: freshBaseTier, target, cfg, goal, context, constraints, access,
-        fileCount, deltaNew, hasWarmCard, warmPriorTokens, classifierHint, sharedBreaker, budgetPressure: underBudgetPressure,
-      })
-    : (() => {
-        const cmFresh = modelUnitCost(freshBaseModel);
-        const eeFresh = effortMultiplier(freshBaseEffort);
-        const pReexplore = (hasWarmCard
-          ? 2000
-          : (warmPriorTokens > 0 ? Math.max(6000, Math.round(warmPriorTokens * 0.25)) : 6000)) * cmFresh;
-        const baselineCost = cm * ee * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + (hasWarmCard ? 2000 : 6000) * cm;
-        const cost = cmFresh * eeFresh * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + pReexplore;
-        return {
-          model: freshBaseModel,
-          effort: freshBaseEffort,
-          tier: freshBaseTier,
-          cost,
-          baselineCost,
-          downgraded: Boolean(quotaFailover),
-          reason: quotaFailover ? 'quota_breaker_failover' : (explicitFresh ? 'explicit_fresh' : (warmContinueActive ? 'warm_continue_preferred' : 'caller_pinned_fresh')),
-        };
-      })();
-
+  const freshModel = quotaFailover?.to_model || baseModel;
+  const reexplore = hasWarmCard ? 2000 : Math.max(6000, Math.round(warmPriorTokens * 0.25));
+  const freshTokens = ee * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase);
   const freshCandidateMeta = {
     action: 'fresh',
     feasible: true,
-    est_cost: Math.round(freshEval.cost),
-    model: freshEval.model,
-    effort: freshEval.effort,
-    reason: freshEval.reason,
+    est_cost: Math.round(modelUnitCost(freshModel) * (freshTokens + reexplore)),
+    model: freshModel,
+    effort: baseEffort,
+    reason: quotaFailover?.reason || (explicitFresh ? 'explicit_fresh' : 'fresh_baseline'),
   };
 
   const candidatesList = [continueCandidate, forkCandidateMeta, compactCandidateMeta, freshCandidateMeta];
-  const baselineFreshCost = Math.round(
-    quotaFailover
-      ? cm * ee * (K_BASE_FRESH + deltaNew + BETA_OUT * oEstBase) + (hasWarmCard ? 2000 : 6000) * cm
-      : freshEval.baselineCost,
-  );
+  const baselineFreshCost = Math.round(cm * (freshTokens + (hasWarmCard ? 2000 : 6000)));
 
   let winner;
   if (explicitFresh) {
@@ -1225,11 +920,8 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     winner = continueCandidate;
   } else {
     const feasible = candidatesList.filter((c) => c.feasible);
-    const hintAction = classifierHint?.route_hint;
     feasible.sort((a, b) => {
       if (a.est_cost !== b.est_cost) return a.est_cost - b.est_cost;
-      if (hintAction && a.action === hintAction && b.action !== hintAction) return -1;
-      if (hintAction && b.action === hintAction && a.action !== hintAction) return 1;
       return ACTION_TIE_ORDER[a.action] - ACTION_TIE_ORDER[b.action];
     });
     winner = feasible[0] || freshCandidateMeta;
@@ -1279,7 +971,6 @@ export function scoreEconomistActions(input = /** @type {Record<string, any>} */
     });
     maskedCarryover = portableHandoff?.prompt || masked || '## Compacted Session Carryover\nPrior context exceeded threshold; starting clean thread.';
   } else {
-    selectedTier = freshEval.tier;
     if (portableHandoff?.prompt) {
       maskedCarryover = portableHandoff.prompt;
     }
@@ -1324,16 +1015,14 @@ export async function evaluateEconomist(input = /** @type {Record<string, any>} 
   const nowMs = Number.isFinite(deps?.nowMs) ? deps.nowMs : (Number.isFinite(input?.nowMs) ? input.nowMs : Date.now());
   const sharedBreaker = input?.sharedBreaker || (input?.sessionsDir ? getSharedBreaker(input.sessionsDir) : null);
 
+  const classifier = await classifyWithUtilityModel();
+  const scored = scoreEconomistActions({ ...input, nowMs, sharedBreaker });
+  const baseAction = scored.baseline_decision?.action || 'fresh';
+  const baseModel = String(input?.target?.execModel || input?.target?.model || scored.selected_model).trim();
+  const baseEffort = scored.selected_effort;
+  const baseTier = scored.selected_tier;
+
   if (mode === 'off') {
-    const scoredOff = scoreEconomistActions({ ...input, nowMs, sharedBreaker });
-    const baseAction = scoredOff.baseline_decision?.action || 'fresh';
-    const baseModel = String(input?.target?.execModel || input?.target?.model || scoredOff.selected_model || 'codex/gpt-6.2-sol').trim();
-    const baseEffort = clampEffortForModel(
-      baseModel,
-      String(input?.target?.effort || 'medium').trim().toLowerCase() || 'medium',
-      cfg?.routing_policy?.model_effort_profiles,
-    );
-    const baseTier = String(input?.target?.tier || cfg?.routing_policy?.default_tier || 'sonnet').trim().toLowerCase() || 'sonnet';
     return {
       mode: 'off',
       chosen_action: baseAction,
@@ -1342,45 +1031,21 @@ export async function evaluateEconomist(input = /** @type {Record<string, any>} 
       selected_model: baseModel,
       selected_effort: baseEffort,
       selected_tier: baseTier,
-      checkpoint_run_id: baseAction === 'fresh' ? null : (scoredOff.baseline_decision?.prior_run_id || null),
+      checkpoint_run_id: baseAction === 'fresh' ? null : (scored.baseline_decision?.prior_run_id || null),
       checkpoint_type: null,
       masked_carryover: null,
       handoff_mode: null,
       handoff_packet: null,
-      candidates: scoredOff.candidates,
-      baseline_fresh_cost: scoredOff.baseline_fresh_cost,
-      chosen_est_cost: scoredOff.baseline_fresh_cost,
+      candidates: scored.candidates,
+      baseline_fresh_cost: scored.baseline_fresh_cost,
+      chosen_est_cost: scored.baseline_fresh_cost,
       est_savings_tokens: 0,
       est_savings_ratio: 0,
-      est_cost_usd: estimateWeightedTokensUsd(scoredOff.baseline_fresh_cost, baseModel, cfg),
+      est_cost_usd: estimateWeightedTokensUsd(scored.baseline_fresh_cost, baseModel, cfg),
       est_savings_usd: 0,
-      classifier: {
-        enabled: false,
-        used: false,
-        fallback: false,
-        model: null,
-        latency_ms: null,
-        hint: null,
-      },
+      classifier,
     };
   }
-
-  const classifier = await classifyWithUtilityModel(input, deps);
-  const scored = scoreEconomistActions({
-    ...input,
-    nowMs,
-    sharedBreaker,
-    classifierHint: classifier.hint,
-  });
-
-  const baseAction = scored.baseline_decision?.action || 'fresh';
-  const baseModel = String(input?.target?.execModel || input?.target?.model || scored.selected_model).trim();
-  const baseEffort = clampEffortForModel(
-    baseModel,
-    String(input?.target?.effort || scored.selected_effort).trim().toLowerCase() || 'medium',
-    cfg?.routing_policy?.model_effort_profiles,
-  );
-  const baseTier = String(input?.target?.tier || scored.selected_tier).trim().toLowerCase() || 'sonnet';
 
   const isShadow = mode === 'shadow';
   const appliedAction = isShadow ? baseAction : scored.chosen_action;

@@ -120,7 +120,7 @@ export const DEFAULT_TIERS = {
   opus: {
     label: 'Opus · 复杂工程',
     usage_share: '~20%',
-    when_to_use: '约 20% 跨文件重构、复杂排查与架构设计（Sol @ high + 疑难 @ xhigh 升 Astra）',
+    when_to_use: '约 20% 跨文件重构、复杂排查与架构设计（Sol @ high，可显式升级至 Astra）',
     consult_model: 'codex/gpt-6.2-sol',
     exec_model: '',
     escalate_model: 'codex/gpt-6.2-astra',

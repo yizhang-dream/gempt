@@ -73,12 +73,6 @@ export function renderEconomistTelemetry(ctx, report, state) {
   const summary = report?.summary || {};
   const total = Number(summary.total_decisions || 0);
   const byAction = summary.by_action || {};
-  const classifierEnabled = Boolean(
-    report?.classifier_enabled ?? state?.utility?.use_as_classifier,
-  );
-  const classifierCalls = Number(summary.classifier_calls || 0);
-  const classifierFallbacks = Number(summary.classifier_fallbacks || 0);
-
   const kpiGrid = el('div', 'economist-kpis');
   const estCostUsd = summary.est_cost_usd;
   const estSavingsUsd = summary.est_savings_usd;
@@ -107,10 +101,7 @@ export function renderEconomistTelemetry(ctx, report, state) {
   }
 
   const metaRow = el('div', 'economist-meta-row');
-  const clsBadge = el('span', 'inline-state-badge', classifierEnabled ? tr('Chore 分类器：已启用') : tr('Chore 分类器：关闭（规则引擎）'));
-  clsBadge.dataset.tone = classifierEnabled ? 'ok' : 'neutral';
-  const clsStats = el('span', 'control-hint', tr('分类器调用 {0} 次 · 回退 {1} 次', fmtCount(ctx, classifierCalls), fmtCount(ctx, classifierFallbacks)));
-  metaRow.append(clsBadge, clsStats);
+  metaRow.append(el('span', 'control-hint', tr('主对话选模型，Economist 复用缓存、回滚或压缩会话。未指定模型时，遇到配额限制可切换备用模型。')));
 
   const actionsBar = el('div', 'economist-actions-grid');
   for (const action of ACTION_ORDER) {

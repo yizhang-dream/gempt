@@ -21,6 +21,7 @@ import { getWorker, retireChildWorkers, setSwarmTitle, upsertWorker, upsertRunLi
 import { finalizeQualityGates, hasQualityGates, removeVerificationPacket } from './runs-gates.mjs';
 import { acquirePooledWorker } from './exec-pool.mjs';
 import { evaluateEconomist } from './economist.mjs';
+import { validateExplicitModel } from './magpie.mjs';
 import { recordEconomistDecision, updateEconomistActualUsage } from './economist-telemetry.mjs';
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
@@ -560,10 +561,12 @@ export async function dispatchRun(args, {
   probeTimeoutMs, waitSec = args.wait_sec, legacyNative = false, returnRecord = false, swarmFork, swarmWake, swarmParent, workflowParent = null, policyConversationId,
   launchDetachedImpl = launchDetached,
 } = /** @type {Record<string, any>} */ ({})) {
+  const config = resolveConfigPath(configPath || env.GEMPT_CONFIG);
+  validateExplicitModel(args.model, args.model !== undefined ? readJsonSafe(config) : undefined);
+  if (args.model !== undefined) args = { ...args, tier: 'explicit' };
   const validated = validateDispatchInputs(args, { env, workflowParent, validateExecTimeoutSec, runError });
   const { workspace, timeoutSec } = validated;
   let { isReadOnly } = validated;
-  const config = resolveConfigPath(configPath || env.GEMPT_CONFIG);
   const sessions = resolveSessionsDir(sessionsDir || env.GEMPT_SESSIONS_DIR);
   const { normalizeWorkspaceCwd, warmExecTarget } = await import('../magpie_plugin/lib/tools.mjs');
   const managedWorkflowWorktree = workflowParent?.worktreePath && workflowParent?.sourceCwd
@@ -576,9 +579,7 @@ export async function dispatchRun(args, {
   const initialSessionId = args.session_id ? validateSessionId(args.session_id) : `exec-${randomUUID()}`;
   let sessionId = initialSessionId;
   let resume = Boolean(args.session_id);
-  let hostContext;
-  let hostId;
-  let policyHost;
+  let hostContext, hostId, policyHost;
   let dispatchPolicy;
   let inspectReservation;
   let workerContext;
@@ -604,11 +605,8 @@ export async function dispatchRun(args, {
       }
     }
   }
-  const callerPinned = Boolean(
-    (typeof args.model === 'string' && args.model.trim())
-    || (typeof args.tier === 'string' && args.tier.trim())
-    || (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim()),
-  );
+  const callerPinned = [args.model, args.gemini_family, args.tier, args.reasoning_effort]
+    .some(value => typeof value === 'string' && value.trim());
   let cwd = managedWorkflowWorktree || requestedCwd, sourceCwd = requestedCwd, worktreePath = managedWorkflowWorktree, record, autoWarmFork = null, economistDecision = null;
   try {
     if (args.session_id) {
@@ -634,7 +632,7 @@ export async function dispatchRun(args, {
       if (candidates.length || (econEnabled && hasRuntimeConfig(rawCfg))) {
         const family = args.gemini_family || (!policyPre || hostContext.conversation_id === policyPre ? hostContext.gemini_family : undefined);
         target = await warmExecTarget({ ...args, gemini_family: family }, {
-          configPath: config, hostConversationId: policyPre, probeTimeoutMs, env,
+          configPath: config, hostConversationId: policyPre, priorSession: prior, magpieConfigDir, probeTimeoutMs, env,
         }).catch(() => null);
         if (target) {
           const tName = args.tier || preCfg?.routing_policy?.default_tier || 'sonnet';
@@ -654,9 +652,9 @@ export async function dispatchRun(args, {
           access: isReadOnly ? 'inspect' : 'change', workspace, workSplit: getWorkSplit(preCfg),
           allowUpgrade: !legacyNative, explicitSessionId: resume, explicitFresh: Boolean(args.fresh),
           explicitTier: args.tier || undefined, explicitModel: args.model || undefined,
-          explicitEffort: args.reasoning_effort || undefined, budgetPressure: Boolean(args.budget_pressure),
+          explicitFamily: args.gemini_family || undefined, explicitEffort: args.reasoning_effort || undefined,
           fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
-          target, candidates, priorsBySession, cfg: preCfg, sessionsDir: sessions,
+          cwd, target, candidates, priorsBySession, cfg: preCfg, sessionsDir: sessions,
         });
         if (economistDecision) economistDecision.caller_pinned = callerPinned;
       }
@@ -672,6 +670,7 @@ export async function dispatchRun(args, {
         policyHost = policyConversationId === undefined ? binding.policyHost : policyConversationId;
       }
       const cfg = resolveEffectiveConfig(raw, policyHost);
+      validateExplicitModel(args.model, cfg);
       const workSplit = getWorkSplit(cfg);
       const hostRoot = !args.swarm_id && !swarmWake && !swarmFork && !workflowParent;
       const lead = hostRoot && workSplit === 'autopilot';

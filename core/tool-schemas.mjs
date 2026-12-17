@@ -13,6 +13,7 @@ export const timeoutSchema = { type: ['number', 'null'], minimum: 0,
 export const outputTokensSchema = { type: ['integer', 'null'], minimum: 1 };
 
 const { description: _geminiFamilyDesc, ...geminiFamily } = WORKLOAD.schema.properties.gemini_family;
+export const modelSchema = { type: 'string', description: 'Pin Magpie provider/id.' };
 const hostConversation = { type: 'string' };
 const access = { type: 'string', enum: ['change', 'inspect'], default: 'change' };
 const qualityGateProperties = {
@@ -30,6 +31,7 @@ export const TOOLS = [
     "Run CLI. wait_command: run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800). gempt-wait --full <run_id>. workspace='share' isolates. Autopilot=1 lead.",
     {
       goal: { type: 'string' },
+      model: modelSchema,
       cwd: { type: 'string' },
       gemini_family: geminiFamily,
       host_conversation_id: hostConversation,
@@ -47,9 +49,10 @@ export const TOOLS = [
       ...qualityGateProperties,
     }, ['goal']),
   tool('gpt_ask',
-    "Sync consult. tier='chore' for summaries. Autopilot: short, no files.",
+    "Use model for consult, models for other modes. tier='chore' for summaries. Autopilot: short, no files.",
     {
       goal: { type: 'string' },
+      model: modelSchema,
       max_output_tokens: outputTokensSchema,
       file_paths: { type: 'array', items: { type: 'string' } },
       cwd: { type: 'string' },
@@ -75,7 +78,7 @@ export const TOOLS = [
       scope: { type: 'string', enum: ['session', 'all'], default: 'session' },
     }),
   tool('gpt_swarm',
-    'Manage Swarm workers and handoffs.',
+    'Manage Swarm.',
     {
       action: { type: 'string', enum: ['title', 'plan', 'add', 'status', 'model', 'models', 'kill', 'channel', 'tasks', 'merge_queue', 'workflow'], default: 'status' },
       all: { type: 'boolean' },

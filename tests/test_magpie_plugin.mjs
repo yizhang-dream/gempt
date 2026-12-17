@@ -2199,6 +2199,8 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
     // Consult multi-turn resume & chore routing
     const c2 = await defaultTools.consult.execute({ goal: 'Follow up question', session_id: c1.session_id }, { agent: 'claude' });
     assert.equal(c2.session_id, c1.session_id);
+    assert.equal(c2.model, 'codex/gpt-6.2-astra');
+    assert.equal(magpie.requests[1].body.model, c1.model);
     assert.equal(magpie.requests[1].body.input.length, 4);
     assert.deepEqual(magpie.requests[1].body.input.slice(0, 2), magpie.requests[0].body.input);
     assert.equal(magpie.requests[1].body.prompt_cache_key, magpie.requests[0].body.prompt_cache_key);
@@ -2389,20 +2391,21 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
     assert.deepEqual(app.packets.find((p) => p.id === 'tool-rpc' && p.result).result,
       { success: true, contentItems: [{ type: 'inputText', text: 'Proceed' }] });
 
-    // Auto-effort escalates complex Opus consult to Astra@xhigh and preserves on resume
+    // Auto effort stays on the configured Opus model, including on resume
     const autoHard = await enabledTools.consult.execute({
       goal: 'Diagnose deadlock and race condition in distributed scheduler state machine',
       tier: 'opus',
     });
-    assert.equal(autoHard.model, 'codex/gpt-6.2-astra');
+    assert.equal(autoHard.model, 'codex/gpt-6.2-sol');
     assert.equal(autoHard.reasoning_effort, 'xhigh');
-    assert.equal(autoHard.escalated, true);
+    assert.equal(autoHard.escalated, false);
     assert.equal(autoHard.auto_effort?.effort, 'xhigh');
 
     const autoResume = await enabledTools.consult.execute({
       goal: 'Summarize root cause',
       session_id: autoHard.session_id,
     });
+    assert.equal(autoResume.model, 'codex/gpt-6.2-sol');
     assert.equal(autoResume.reasoning_effort, 'xhigh');
     assert.equal(autoResume.auto_effort, null);
 

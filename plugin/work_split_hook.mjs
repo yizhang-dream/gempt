@@ -692,6 +692,25 @@ function recentFailures(getRunSnapshot, { conversationId = '' } = {}) {
   return false;
 }
 
+function sessionModelHint(cfg, family, leadMode) {
+  const policy = cfg?.routing_policy;
+  const paired = getPairing(policy, family);
+  const active = paired === 'default' || paired === 'auto' ? null : paired;
+  const ids = [
+    ...Object.values(policy?.pairings || {}),
+    ...Object.values(cfg?.tiers || {}).flatMap(t => [t?.exec_model, t?.consult_model, t?.escalate_model]),
+    cfg?.utility?.model,
+  ];
+  const valid = id => typeof id === 'string' && /^[\w./:@+-]{1,80}$/.test(id) && id.includes('/');
+  const others = [...new Set(ids.filter(id => valid(id) && id !== active))].slice(0, 4);
+  return {
+    modelMeta: valid(active) ? `, model=${active}` : '',
+    hint: ` Set model="..." on gpt_run/gpt_ask${leadMode ? '' : '/gpt_swarm'} or omit for pairing/default.`
+      + (others.length ? ` Options: ${others.join(', ')}.` : '')
+      + (leadMode ? '' : ' List via gpt_swarm(action="models", all=true).'),
+  };
+}
+
 async function runnerProblem(family, cfg) {
   const [{ resolveRunnerId }, { pidAlive }] = await Promise.all([
     import(`${runtime}core/runners/registry.mjs`),
@@ -1114,16 +1133,15 @@ export async function handle(payload) {
       return rememberRouting(state);
     })) return {};
     const effortMode = getAutoEffort(cfg?.routing_policy) ? 'auto' : getMcpEffort(cfg?.routing_policy);
-    const pairedModel = family ? getPairing(cfg?.routing_policy, family) : '';
-    const modelMeta = pairedModel && pairedModel !== 'default' ? `, model=${pairedModel}` : '';
+    const { modelMeta, hint } = sessionModelHint(cfg, family, leadMode);
     const effortMeta = ` [effort=${effortMode}${modelMeta}]`;
     if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
     if (ordinary === 'assist') {
       return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''})${effortMeta}.\n`
-        + assistBanner + bindingHint)] };
+        + assistBanner + bindingHint + hint)] };
     }
     return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''})${effortMeta}.\n`
-      + guidance + bindingHint)] };
+      + guidance + bindingHint + hint)] };
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);
   const steps = await updateState(conversationId, (state, persistent = true) => {

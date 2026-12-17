@@ -303,6 +303,13 @@ test('Artifact store enforces 20-per-repo retention cap and isolates repos/sessi
 
   const latestA = loadLatestHandoffPacket(sessionsDir, { cwd: repoA });
   assert.equal(latestA.id, 'pkt-a-25');
+  assert.equal(loadLatestHandoffPacket(sessionsDir), null);
+  assert.equal(loadLatestHandoffPacket({ sessionsDir, cwd: '  ', fallbackToRepo: true }), null);
+  assert.equal(loadLatestHandoffPacket(sessionsDir, { cwd: join(repoA, 'missing') }), null);
+  assert.equal(loadLatestHandoffPacket(sessionsDir, { cwd: repoA, repoKey: keyB }), null);
+  assert.equal(loadLatestHandoffPacket(sessionsDir, { sessionId: 'unknown', fallbackToRepo: true }), null);
+  assert.equal(loadLatestHandoffPacket(sessionsDir, { swarmId: 'unknown', fallbackToRepo: true }), null);
+  assert.equal(loadLatestHandoffPacket(sessionsDir, { sessionId: 'sess-b' }).id, 'pkt-b-2');
 
   const latestEven = loadLatestHandoffPacket(sessionsDir, { cwd: repoA, sessionId: 'sess-even' });
   assert.equal(latestEven.id, 'pkt-a-24');

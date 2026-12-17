@@ -90,10 +90,6 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     for (const [id, value] of Object.entries(fields)) {
       if (!dirty.has(id) && $(id)) $(id).value = value ?? '';
     }
-    const classifierEl = $('utility-use-classifier');
-    if (classifierEl && !dirty.has('utility-use-classifier')) {
-      classifierEl.checked = Boolean(state.utility?.use_as_classifier);
-    }
     renderKey();
     $('codex-cli-path').placeholder = state.codex_auto_detected_path || tr('自动检测');
     $('codex-cli-status').textContent = state.codex_cli_available
@@ -155,9 +151,6 @@ export function mountAdvancedSettings($, { transport, showToast, refresh, refres
     }
     stage('utility-model', 'utility', 'model', $('utility-model').value.trim());
     stage('utility-effort', 'utility', 'reasoning_effort', $('utility-effort').value);
-    if (dirty.has('utility-use-classifier') && $('utility-use-classifier')) {
-      (settings.utility ||= {}).use_as_classifier = Boolean($('utility-use-classifier').checked);
-    }
     if (dirty.has('economist-mode') && $('economist-mode')) {
       const mode = $('economist-mode').value;
       settings.economist = { mode, enabled: mode !== 'off' };

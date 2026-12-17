@@ -644,6 +644,9 @@ export function listHandoffPackets(sessionsDirOrArg, filter = /** @type {Record<
   const explicitRepoKey = typeof (query?.repoKey ?? query?.repo_key) === 'string' && String(query.repoKey ?? query.repo_key).trim()
     ? sanitizeRepoKey(query.repoKey ?? query.repo_key, repoCtx)
     : null;
+  // An invalid workspace must never turn a scoped lookup into a global scan.
+  if (query?.cwd != null && !repoCtx) return [];
+  if (repoCtx && explicitRepoKey && explicitRepoKey !== repoCtx.repo_key) return [];
   const targetRepoKey = explicitRepoKey || repoCtx?.repo_key || null;
 
   const candidateDirs = [];
@@ -700,11 +703,14 @@ export function loadLatestHandoffPacket(sessionsDirOrArg, filter = /** @type {Re
     sessionsDir = sessionsDirOrArg.sessionsDir;
     query = sessionsDirOrArg;
   }
+  const hasId = value => typeof value === 'string' && value.trim().length > 0;
+  const repoScoped = hasId(query?.cwd) || hasId(query?.repoKey ?? query?.repo_key);
+  if (!repoScoped && ![query?.sessionId, query?.session_id, query?.swarmId, query?.swarm_id].some(hasId)) return null;
   const matches = listHandoffPackets(sessionsDir, query);
   if (matches.length) return matches[0];
 
   // Optional repo-wide fallback when session/swarm specific query had no exact hit.
-  if (query?.fallbackToRepo && (query?.cwd || query?.repoKey || query?.repo_key)) {
+  if (query?.fallbackToRepo && repoScoped) {
     const repoMatches = listHandoffPackets(sessionsDir, {
       cwd: query.cwd,
       repoKey: query.repoKey || query.repo_key,

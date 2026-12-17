@@ -33,6 +33,11 @@
     "work_split": "balanced",
     "concurrency": "auto",
     "default_tier": "sonnet",
+    "pairings": {
+      "hydrogen": "default",
+      "neon": "default",
+      "carbon": "default"
+    },
     "failover_mode": "subscription_only",
     "auto_effort": false,
     "excluded_models": []
@@ -40,7 +45,7 @@
   "tiers": {
     "sonnet": {
       "label": "Sonnet · 日常高频",
-      "when_to_use": "约 75% 日常开发、UI/前端、单测与常规修改",
+      "when_to_use": "日常开发、单测与常规修改。主对话可在 gpt_run / gpt_ask / gpt_swarm 直接传 model，省略则用配对或默认档，不自动降档。",
       "consult_model": "codex/gpt-6.2-sol",
       "exec_model": "",
       "reasoning_effort": "medium",
@@ -50,7 +55,7 @@
     },
     "opus": {
       "label": "Opus · 复杂工程",
-      "when_to_use": "约 20% 跨文件重构、复杂排查与架构设计（Sol @ high + 疑难 @ xhigh 升 Astra）",
+      "when_to_use": "约 20% 跨文件重构、复杂排查与架构设计（Sol @ high，可显式升级至 Astra）",
       "consult_model": "codex/gpt-6.2-sol",
       "exec_model": "",
       "escalate_model": "codex/gpt-6.2-astra",
@@ -77,8 +82,7 @@
     "reasoning_effort": "low",
     "api_mode": "chat",
     "max_output_tokens": null,
-    "fallback_models": [],
-    "use_as_classifier": false
+    "fallback_models": []
   },
   "economist": {
     "enabled": true,
@@ -86,8 +90,7 @@
     "warm_ttl_sec": 300,
     "compact_threshold_tokens": 60000,
     "hard_context_limit": 120000,
-    "cache_read_discount": 0.1,
-    "classifier_timeout_ms": 3000
+    "cache_read_discount": 0.1
   },
   "ui": {
     "language": "auto"

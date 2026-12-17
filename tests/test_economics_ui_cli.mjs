@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { recordEconomistDecision, updateEconomistActualUsage } from '../core/economist-telemetry.mjs';
 import { listIndexedRunEntries, readIndexedRun, upsertRunIndex } from '../core/run-store.mjs';
-import { readState, updateSettings } from '../magpie_plugin/lib/backend.mjs';
+import { readEconomics, readState, updateSettings } from '../magpie_plugin/lib/backend.mjs';
 import { dispatchPageApi } from '../magpie_plugin/lib/page-api.mjs';
 import { mountAdvancedSettings } from '../magpie_plugin/ui/advanced-settings.js';
 import { createHttpTransport } from '../magpie_plugin/ui/http.js';
@@ -220,7 +220,7 @@ test('gempt compact-db CLI compacts bloated runs.sqlite in dry-run and live mode
   assert.equal(listIndexedRunEntries({ sessionsDir }).length, 4);
 });
 
-test('page-api GET /api/economics and backend settings wire economist and use_as_classifier', async (t) => {
+test('page-api GET /api/economics and backend settings accept legacy classifier settings but report it disabled', async (t) => {
   const { sessionsDir, magpieDir, configPath } = makeTempFixture(t, 'gempt-econ-api-');
   seedTelemetry(sessionsDir);
 
@@ -278,6 +278,7 @@ test('page-api GET /api/economics and backend settings wire economist and use_as
   const nextState = await readState(opts);
   assert.equal(nextState.economist.mode, 'shadow');
   assert.equal(nextState.utility.use_as_classifier, true);
+  assert.equal(readEconomics(opts).classifier_enabled, false);
 
   let fetchedUrl;
   const http = createHttpTransport('key-1', async (path) => {
@@ -288,12 +289,14 @@ test('page-api GET /api/economics and backend settings wire economist and use_as
   assert.equal(fetchedUrl, './api/economics?range=24h&limit=10&scope=conversation&conversationId=conv-a');
 });
 
-test('console-economics.js renders telemetry with zero innerHTML and advanced-settings handles checkbox & economist mode', async (t) => {
+test('console-economics.js renders telemetry with zero innerHTML and advanced-settings only exposes economist mode', async (t) => {
   const econSource = readFileSync(join(REPO_ROOT, 'magpie_plugin/ui/modules/console-economics.js'), 'utf8');
   const advSource = readFileSync(join(REPO_ROOT, 'magpie_plugin/ui/advanced-settings.js'), 'utf8');
   assert.doesNotMatch(econSource, /\.\s*innerHTML\b|\[\s*['"]innerHTML['"]\s*\]/);
   assert.doesNotMatch(advSource, /\.\s*innerHTML\b|\[\s*['"]innerHTML['"]\s*\]/);
 
+  const markup = readFileSync(join(REPO_ROOT, 'magpie_plugin/ui/index.html'), 'utf8');
+  assert.doesNotMatch(markup + advSource + econSource, /utility-use-classifier|use_as_classifier|classifier_enabled/);
   const prevDoc = globalThis.document;
   t.after(() => { globalThis.document = prevDoc; });
   globalThis.document = {
@@ -355,7 +358,7 @@ test('console-economics.js renders telemetry with zero innerHTML and advanced-se
   const advIds = [
     'advanced-form', 'language-auto', 'advanced-reset', 'advanced-save', 'gateway-test',
     'gateway-clear', 'reset-apply', 'advanced-init', 'gateway-result', 'gateway-key',
-    'gateway-url', 'gateway-key-env', 'utility-model', 'utility-effort', 'utility-use-classifier',
+    'gateway-url', 'gateway-key-env', 'utility-model', 'utility-effort',
     'economist-mode', 'excluded-models', 'codex-cli-path', 'codex-timeout', 'consult-timeout',
     'codex-extra-args', 'advanced-config-path', 'codex-cli-status', 'gateway-models', 'runner-cli-list',
     'reset-confirm', 'reset-keep-gateway', 'reset-cancel',
@@ -383,11 +386,8 @@ test('console-economics.js renders telemetry with zero innerHTML and advanced-se
     utility: { model: 'auto/deepseek-v4.1-flash', reasoning_effort: 'low', use_as_classifier: false },
     economist: { enabled: true, mode: 'active' },
   });
-  assert.equal(advDom['utility-use-classifier'].checked, false);
   assert.equal(advDom['economist-mode'].value, 'active');
 
-  advDom['utility-use-classifier'].checked = true;
-  advDom['advanced-form'].dispatchEvent({ type: 'change', target: advDom['utility-use-classifier'] });
   advDom['economist-mode'].value = 'shadow';
   advDom['advanced-form'].dispatchEvent({ type: 'change', target: advDom['economist-mode'] });
   assert.equal(advDom['advanced-save'].disabled, false);
@@ -395,7 +395,6 @@ test('console-economics.js renders telemetry with zero innerHTML and advanced-se
   advDom['advanced-form'].dispatchEvent({ type: 'submit', preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(savedPayloads, [{
-    utility: { use_as_classifier: true },
     economist: { mode: 'shadow', enabled: true },
     scope: 'global',
   }]);

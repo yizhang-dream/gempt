@@ -1,9 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
-
-import { EFFORT_RANK } from '../core/config.mjs';
+import { CircuitBreaker, modelBreakerKey } from '../core/runners/circuit-breaker.mjs';
 import { scoreEconomistActions } from '../core/economist.mjs';
 
 test('explicitSessionId + explicitFresh never returns an infeasible continue decision with Infinity cost', () => {
@@ -56,7 +53,7 @@ test('explicitSessionId + explicitFresh never returns an infeasible continue dec
   assert.ok(!(scored.chosen_action === 'continue' && scored.reason === 'explicit_fresh'));
 });
 
-test('Astra model enforces medium effort floor even when incoming target effort is low', () => {
+test('Economist preserves resolved effort even outside the auto-effort profile', () => {
   const scored = scoreEconomistActions({
     goal: 'typo fix in README',
     access: 'inspect',
@@ -78,41 +75,30 @@ test('Astra model enforces medium effort floor even when incoming target effort 
   });
 
   assert.equal(scored.selected_model, 'codex/gpt-6.3-astra');
-  assert.ok(
-    EFFORT_RANK[scored.selected_effort] >= EFFORT_RANK.medium,
-    `expected Astra effort >= medium, got '${scored.selected_effort}'`,
-  );
+  assert.equal(scored.selected_effort, 'low');
+  const high = scoreEconomistActions({
+    target: { model: 'step/step-5', tier: 'opus', effort: 'xhigh' },
+    access: 'inspect', budget_pressure: true,
+  });
+  assert.equal(high.selected_effort, 'xhigh');
 });
 
-test('classifyWithUtilityModel timeout timer keeps event loop alive until timeout fallback settles', () => {
-  const economistUrl = pathToFileURL(new URL('../core/economist.mjs', import.meta.url).pathname).href;
-  const script = `
-    import assert from 'node:assert/strict';
-    import { evaluateEconomist } from ${JSON.stringify(economistUrl)};
-    const res = await evaluateEconomist({
-      goal: 'Check status',
-      access: 'inspect',
-      target: { cli: 'codex', model: 'codex/gpt-6.2-sol', effort: 'medium', tier: 'sonnet' },
-      candidates: [],
-      priorsBySession: new Map(),
-      cfg: {
-        utility: { model: 'westlake-a/deepseek-flash', use_as_classifier: true },
-        economist: { enabled: true, mode: 'active', classifier_timeout_ms: 80 },
-      },
-    }, {
-      classifierImpl: ({ signal }) => new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')));
-      }),
-    });
-    assert.equal(res.classifier.used, false);
-    assert.equal(res.classifier.fallback, true);
-    assert.match(res.classifier.error, /timed out/i);
-    console.log(JSON.stringify({ ok: true, error: res.classifier.error }));
-  `;
-  const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-    encoding: 'utf8',
-    timeout: 5000,
-  });
-  assert.equal(proc.status, 0, `expected exit 0, got ${proc.status}; stderr=${proc.stderr}`);
-  assert.match(proc.stdout, /"ok":true/);
+test('only a quota breaker can switch a fresh model and explicit pins prevent it', () => {
+  const sharedBreaker = new CircuitBreaker({ failureThreshold: 1 });
+  const model = 'codex/gpt-6.3-astra';
+  const alt = 'claude/opus';
+  const key = modelBreakerKey(model);
+  const target = { model, tier: 'fable', effort: 'xhigh', fallbackModels: [alt] };
+  const score = pins => scoreEconomistActions({ sharedBreaker, target, ...pins });
+  sharedBreaker.recordFailure(key, 'connection reset');
+  assert.equal(score({}).selected_model, model);
+  sharedBreaker.recordQuotaLimit(key, '429 rate limit');
+  const failover = score({});
+  assert.equal(failover.reason, 'quota_breaker_failover');
+  assert.equal(failover.selected_model, alt);
+  assert.equal(failover.selected_tier, target.tier);
+  assert.equal(failover.selected_effort, target.effort);
+  for (const pin of [{ explicitModel: model }, { explicitFamily: 'neon' }, { explicitTier: 'fable' }]) {
+    assert.equal(score(pin).selected_model, model);
+  }
 });

@@ -16,6 +16,12 @@ Instead of locking into a hardcoded collaboration template, write a short async 
 Top-level `await` is supported with zero imports. All primitives are injected into the script scope.
 When the workflow takes longer than `wait_sec`, it returns `{ run_id, wait_command }` — wait for completion using `run_command(CommandLine=wait_command, WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)`.
 
+## Model choice and budgets
+
+The main conversation can pass `model="provider/id"` directly to `gpt_run`, single-model `gpt_ask` or `gpt_swarm`. Outside Autopilot, get Magpie IDs with `gpt_swarm(action="models", all=true)`. Omit `model` for the configured Gemini pairing or Magpie subscription discovery. In scripts, set `model` on each `harness` or `ask` that requires a specific model.
+
+GemPT never downgrades model, tier or effort for cost. The soft threshold sets `budget_pressure` and emits a warning. The hard cap still blocks dispatch. An unpinned model can fail over on a 429 quota limit.
+
 ## Primitives
 
 | Primitive | Behavior |

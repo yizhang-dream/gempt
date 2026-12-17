@@ -10,7 +10,7 @@ import {
   getAutoEffort, getExecSandboxConfig, getMcpEffort, getPairing, hasRuntimeConfig,
   isPairingModelId, resolveEffectiveConfig,
 } from '../../../core/config.mjs';
-import { pickDelegatePlan } from '../../../core/magpie.mjs';
+import { pickDelegatePlan, validateExplicitModel } from '../../../core/magpie.mjs';
 import { CONSULT_TIERS, VALID_EFFORTS_SET } from './constants.mjs';
 import { isLoopbackUrl } from './gateway.mjs';
 
@@ -71,17 +71,19 @@ export async function resolveRuntimeConfig({ configPath, magpieConfigDir, hostCo
 }
 
 
-async function pairedModel(runtime, args, session, probeTimeoutMs) {
-  if (args.tier || (session && !session.paired_model)) return null;
+async function pairedModel(runtime, args, session, probeTimeoutMs, resumedModel) {
+  const pairedTier = /^(paired(?::[a-z]+)?|mcp)$/.test(session?.tier || '');
+  if (session && !session.paired_model && !(pairedTier && resumedModel)) return null;
+  if (!resumedModel && (args.tier || args.escalate === true)) return null;
   const { cfg } = runtime;
   const family = Object.hasOwn(WORKLOAD.pairings, args.gemini_family) ? args.gemini_family : '';
   if (!session && !args.mcp && !family) return null;
   const tier = session
-    ? (/^(paired(?::[a-z]+)?|mcp)$/.test(session.tier || '') ? session.tier : 'paired')
+    ? (pairedTier ? session.tier : 'paired')
     : (family ? `paired:${family}` : 'mcp');
-  let model = session?.paired_model || getPairing(cfg.routing_policy, family);
+  let model = resumedModel || session?.paired_model || getPairing(cfg.routing_policy, family);
   const excluded = resolveExcludedTokens(cfg);
-  if (model === 'default') {
+  if (!model || model === 'default' || model === 'auto') {
     const probe = runtime.probe ?? await probeMagpie(runtime.baseUrl, runtime.apiKey, probeTimeoutMs, excluded, { magpieConfigDir: runtime.magpieConfigDir });
     model = pickDelegatePlan(probe)?.tiers.sonnet.consult_model;
     if (!model) throw new Error('Select a Magpie delegate in GemPT.');
@@ -119,7 +121,7 @@ function isSubscriptionCompatibleFallback(primaryModel, fallbackModel) {
   return true;
 }
 
-function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOverride } = /** @type {Record<string, any>} */ ({})) {
+function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOverride, resumedModel } = /** @type {Record<string, any>} */ ({})) {
   const policy = cfg?.routing_policy || {};
   const failoverMode = String(policy.failover_mode || 'subscription_only').trim() || 'subscription_only';
   const raw = String(requestedTier || '').trim().toLowerCase();
@@ -135,8 +137,8 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
     return {
       tier: 'chore',
       failoverMode,
-      model: String(util.model || DEFAULT_UTILITY.model),
-      execModel: String(util.model || DEFAULT_UTILITY.model),
+      model: resumedModel || String(util.model || DEFAULT_UTILITY.model),
+      execModel: resumedModel || String(util.model || DEFAULT_UTILITY.model),
       effort: effortOverride || String(util.reasoning_effort ?? 'low'),
       apiMode: String(util.api_mode || 'chat'),
       maxOutputTokens: util.max_output_tokens ?? null,
@@ -146,7 +148,7 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
   }
 
   const tierCfg = { ...DEFAULT_TIERS[effectiveTier], ...(cfg?.tiers?.[effectiveTier] || {}) };
-  let model = String(tierCfg.consult_model || DEFAULT_TIERS[effectiveTier].consult_model).trim();
+  let model = resumedModel || String(tierCfg.consult_model || DEFAULT_TIERS[effectiveTier].consult_model).trim();
   let effort = String(effortOverride || tierCfg.reasoning_effort || 'medium').trim();
   const thresh = String(tierCfg.escalate_effort_threshold || DEFAULT_TIERS[effectiveTier].escalate_effort_threshold || 'high').trim();
   const threshRank = EFFORT_RANK[thresh] ?? 4;
@@ -155,8 +157,7 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
   }
 
   let escalated = false;
-  const meetsThreshold = (EFFORT_RANK[effort] ?? 3) >= threshRank;
-  if ((escalate || meetsThreshold) && tierCfg.escalate_model && !model.startsWith('auto/')) {
+  if (!resumedModel && (escalate || raw === 'fable') && tierCfg.escalate_model && !model.startsWith('auto/')) {
     model = String(tierCfg.escalate_model).trim();
     escalated = true;
   }
@@ -185,7 +186,7 @@ function resolveTierTarget(cfg, requestedTier, { allowChore, escalate, effortOve
     tier: effectiveTier,
     failoverMode,
     model,
-    execModel: escalated ? model : (String(tierCfg.exec_model || '').trim() || model),
+    execModel: resumedModel || escalated ? model : (String(tierCfg.exec_model || '').trim() || model),
     effort,
     apiMode: String(tierCfg.api_mode || 'responses'),
     maxOutputTokens: tierCfg.max_output_tokens ?? null,
@@ -200,18 +201,19 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
   if (explicitEffort && !VALID_EFFORTS_SET.has(explicitEffort)) {
     throw new Error(`Invalid reasoning_effort '${explicitEffort}'.`);
   }
-  const explicitModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : '';
+  // Multi-model consults persist a comma-separated display label, not a routing ID.
+  const resumedModel = args.model === undefined && isPairingModelId(priorSession?.model) && !priorSession.model.includes(',')
+    ? priorSession.model : '';
+  const explicitModel = resumedModel && priorSession.tier === 'explicit' ? resumedModel : args.model;
+  validateExplicitModel(explicitModel, cfg);
   if (explicitModel) {
-    if (!isPairingModelId(explicitModel)) {
-      throw new Error(`Invalid explicit model ID '${explicitModel}'.`);
-    }
     const effort = explicitEffort || String(priorSession?.reasoning_effort || '').trim() || getMcpEffort(cfg.routing_policy);
     const profile = resolveModelEffortProfile(explicitModel, cfg.routing_policy?.model_effort_profiles);
     const minEffort = profile?.min && EFFORT_RANK[effort] < EFFORT_RANK[profile.min] ? profile.min : effort;
     const effectiveRoute = {
       model: explicitModel,
       effort: minEffort,
-      tier: args.tier || priorSession?.tier || 'paired',
+      tier: 'explicit',
       source: 'explicit_model',
     };
     return {
@@ -231,25 +233,31 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
       effectiveRoute,
     };
   }
-  const paired = await pairedModel(runtime, args, priorSession, probeTimeoutMs);
+  if (resumedModel && resolveExcludedTokens(cfg).some(token => resumedModel.toLowerCase().includes(token))) {
+    throw new Error('The session model is excluded by the routing policy.');
+  }
+  const paired = await pairedModel(runtime, args, priorSession, probeTimeoutMs, resumedModel);
   const policy = cfg.routing_policy;
-  const escalate = Boolean(args.escalate);
-  const resolveTarget = (effortOverride) => {
-    if (!paired) return resolveTierTarget(cfg, args.tier || priorSession?.tier, { allowChore, escalate, effortOverride });
+  const escalate = !resumedModel && args.escalate === true;
+  const effortOverride = explicitEffort || String(priorSession?.reasoning_effort || '').trim();
+  let resolved;
+  if (!paired) {
+    const tier = resumedModel ? priorSession.tier : args.tier || priorSession?.tier;
+    resolved = resolveTierTarget(cfg, tier, { allowChore, escalate, effortOverride, resumedModel });
+  } else {
     const profile = resolveModelEffortProfile(paired.model, policy?.model_effort_profiles);
     // When auto_effort is active and caller did not pin effort, avoid silently defaulting paired calls to mcp_effort='xhigh'.
     const fallbackEffort = getAutoEffort(policy) ? (profile?.default || 'medium') : getMcpEffort(policy);
     const effort = effortOverride || fallbackEffort;
     const clampedEffort = profile?.min && EFFORT_RANK[effort] < EFFORT_RANK[profile.min] ? profile.min : effort;
-    return {
+    resolved = {
       ...paired,
       effort: clampedEffort,
       apiMode: 'responses',
       maxOutputTokens: null,
       escalated: false,
     };
-  };
-  let resolved = resolveTarget(explicitEffort || String(priorSession?.reasoning_effort || '').trim());
+  }
   let autoEffortInfo = null;
   if (getAutoEffort(policy) && !explicitEffort && !priorSession && resolved.tier !== 'chore') {
     autoEffortInfo = classifyTaskEffort({
@@ -258,7 +266,8 @@ export async function resolveGptTarget(runtime, args, priorSession, { allowChore
       fileCount: Array.isArray(args.file_paths) ? args.file_paths.length : 0,
       modelProfiles: policy?.model_effort_profiles,
     });
-    resolved = resolveTarget(autoEffortInfo.effort);
+    // Effort scoring cannot change the resolved model, tier or fallback list.
+    resolved.effort = autoEffortInfo.effort;
   }
   const routeSource = explicitEffort
     ? 'explicit_effort'
@@ -290,7 +299,7 @@ export function execRunner(requested, model, access, sandbox, cfg, configPath, e
 
 export async function warmExecTarget(args, options) {
   const runtime = await resolveRuntimeConfig(options);
-  const { resolved } = await resolveGptTarget(runtime, args, null, { ...options, allowChore: args.access === 'inspect' });
+  const { resolved } = await resolveGptTarget(runtime, args, options.priorSession, { ...options, allowChore: args.access === 'inspect' });
   const model = resolved.execModel || resolved.model;
   const settings = getExecSandboxConfig(runtime.cfg, args);
   const sandbox = settings.sandbox || settings.defaultSandbox;

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { isAstraModel } from '../magpie_plugin/lib/routing.mjs';
 import { createHandoffPacket, saveHandoffPacket } from './handoff-packet.mjs';
 import { estimateUsageCostUsd, resolveModelPricing, roundUsd } from './pricing.mjs';
 import { normalizeUsage } from './token-usage.mjs';
@@ -408,20 +407,6 @@ export function createWorkflowBudgetTracker({
     const pinnedTier = Boolean(stepSpec.pinned_tier);
     const pinnedEffort = Boolean(stepSpec.pinned_effort);
 
-    let effectiveTier = stepSpec.tier ?? undefined;
-    let effectiveEffort = stepSpec.effort ?? undefined;
-    let downgraded = false;
-
-    if (!pinnedEffort) {
-      const targetModel = stepSpec.model || '';
-      effectiveEffort = targetModel && isAstraModel(targetModel) ? 'medium' : 'low';
-      downgraded = true;
-    }
-    if (!pinnedTier && !pinnedModel) {
-      effectiveTier = stepSpec.kind === 'ask' ? 'chore' : 'sonnet';
-      downgraded = true;
-    }
-
     const pinnedRespected = pinnedModel || pinnedTier || pinnedEffort;
     if (pinnedRespected) {
       const pinnedBits = [
@@ -434,9 +419,9 @@ export function createWorkflowBudgetTracker({
 
     return {
       budget_pressure: true,
-      effective_tier: effectiveTier,
-      effective_effort: effectiveEffort,
-      downgraded,
+      effective_tier: stepSpec.tier ?? undefined,
+      effective_effort: stepSpec.effort ?? undefined,
+      downgraded: false,
       pinned_respected: pinnedRespected,
     };
   }
@@ -520,7 +505,7 @@ export function createWorkflowBudgetTracker({
       pressure = applyBudgetPressure(stepSpec);
     }
 
-    let est = estimateDispatchReservation({
+    const est = estimateDispatchReservation({
       kind: stepDesc.kind,
       prompt: stepSpec.prompt,
       model: stepSpec.model,
@@ -567,22 +552,6 @@ export function createWorkflowBudgetTracker({
     if (!pressure.budget_pressure && reachesSoftThreshold(nextTokens, nextUsd)) {
       markSoftWarn(stepDesc);
       pressure = applyBudgetPressure(stepSpec);
-      const downgradedEst = estimateDispatchReservation({
-        kind: stepDesc.kind,
-        prompt: stepSpec.prompt,
-        model: stepSpec.model,
-        cli: stepSpec.cli,
-        tier: pressure.effective_tier,
-        effort: pressure.effective_effort,
-        pricingConfig,
-        estimateTokens: stepSpec.estimate_tokens,
-        estimateUsd: stepSpec.estimate_usd,
-      });
-      est = {
-        ...downgradedEst,
-        est_tokens: Math.min(est.est_tokens, downgradedEst.est_tokens),
-        est_usd: roundUsd(Math.min(est.est_usd, downgradedEst.est_usd)),
-      };
     }
 
     activeReservations.set(reservationId, {

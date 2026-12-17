@@ -12,6 +12,7 @@ import { readRun } from '../core/runs.mjs';
 import { finalizeQualityGates, finalizeQualityGatesAsync } from '../core/runs-gates.mjs';
 import { compactRunReceipt } from '../core/runs-io.mjs';
 import { dispatchWorkflow, executeWorkflowScript, WorkflowBudgetExhaustedError } from '../core/workflow-runtime.mjs';
+import { createWorkflowBudgetTracker } from '../core/workflow-budget.mjs';
 import { buildWorkflowTrace, renderTraceMarkdown } from '../core/workflow-trace.mjs';
 import { computeVerifyFailureFingerprint, computeWorkspaceFingerprint } from '../core/workspace-fingerprint.mjs';
 
@@ -48,7 +49,21 @@ function makeFixture(t, prefix = 'gempt-p2-') {
   return { root, repo, sessionsDir, wtDir, configPath, env };
 }
 
-test('Phase 2.1: 80% soft threshold emits single warning, downgrades unpinned dispatches, respects caller-pinned model/effort, and guides Economist', async (t) => {
+test('Soft budget reservations preserve the route and still count in full against the hard cap', () => {
+  const budget = createWorkflowBudgetTracker({ budget_tokens: 1000, soft_threshold_ratio: 0.8 });
+  const step = { kind: 'ask', model: 'claude/opus', tier: 'opus', effort: 'high' };
+  for (const estimate_tokens of [800, 150]) {
+    const result = budget.reserve({ ...step, estimate_tokens });
+    assert.equal(result.budget_pressure, true);
+    assert.equal(result.effective_tier, step.tier);
+    assert.equal(result.effective_effort, step.effort);
+    assert.equal(result.downgraded, false);
+    assert.equal(result.reserved_tokens, estimate_tokens);
+  }
+  assert.throws(() => budget.reserve({ ...step, estimate_tokens: 51 }), WorkflowBudgetExhaustedError);
+});
+
+test('Phase 2.1: soft threshold warns once and leaves unpinned and pinned dispatches unchanged', async (t) => {
   const { repo, sessionsDir, configPath, env } = makeFixture(t, 'gempt-p2-soft-');
   const dispatches = [];
   const emittedEvents = [];
@@ -104,11 +119,11 @@ test('Phase 2.1: 80% soft threshold emits single warning, downgrades unpinned di
   // Step 1 ran cleanly without budget pressure
   assert.equal(dispatches[0].budget_pressure, undefined);
 
-  // Step 2 (unpinned) received budget pressure + downgraded tier & low effort
+  // Step 2 (unpinned) received only the budget warning
   assert.equal(dispatches[1].budget_pressure, true);
-  assert.equal(dispatches[1].effort, 'low');
-  assert.equal(dispatches[1].reasoning_effort, 'low');
-  assert.equal(dispatches[1].tier, 'sonnet');
+  assert.equal(dispatches[1].effort, undefined);
+  assert.equal(dispatches[1].reasoning_effort, undefined);
+  assert.equal(dispatches[1].tier, undefined);
 
   // Step 3 (caller-pinned) kept exact pinned model, tier, and effort + honest log
   assert.equal(dispatches[2].budget_pressure, true);
@@ -125,7 +140,7 @@ test('Phase 2.1: 80% soft threshold emits single warning, downgrades unpinned di
   assert.equal(outcome.budget_summary.known_tokens, 9100);
   assert.equal(outcome.budget_summary.reserved_tokens, 0);
 
-  // Economist routing also downgrades unpinned tasks under budgetPressure while respecting pinned ones
+  // Economist routing preserves both routes under budget pressure
   const ecoCfg = {
     economist: { enabled: true, mode: 'active' },
     tiers: {
@@ -143,9 +158,9 @@ test('Phase 2.1: 80% soft threshold emits single warning, downgrades unpinned di
     priorsBySession: new Map(),
     cfg: ecoCfg,
   });
-  assert.equal(unpinnedEco.selected_model, 'codex/gpt-6.2-sol');
-  assert.equal(unpinnedEco.selected_effort, 'low');
-  assert.match(unpinnedEco.reason, /budget_pressure/);
+  assert.equal(unpinnedEco.selected_model, 'codex/gpt-6.3-astra');
+  assert.equal(unpinnedEco.selected_effort, 'high');
+  assert.equal(unpinnedEco.selected_tier, 'opus');
 
   const pinnedEco = await evaluateEconomist({
     goal: 'Refactor the entire distributed architecture across 12 modules',

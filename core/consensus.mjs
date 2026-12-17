@@ -26,6 +26,20 @@ export function normalizeConsultMode(raw) {
   return mode;
 }
 
+export function validateConsultSelection(args) {
+  const mode = normalizeConsultMode(args.mode);
+  if (args.model !== undefined && args.models !== undefined) {
+    throw new Error('Specify either model or models, never both.');
+  }
+  if (args.model !== undefined && mode !== 'consult') {
+    throw new Error('Use models: [...] for multi-model modes or mode: "consult" with a single model.');
+  }
+  if (args.models !== undefined && !Array.isArray(args.models)) {
+    throw new Error('Invalid models: expected an array of model IDs.');
+  }
+  return mode;
+}
+
 function modelProviderPrefix(modelId) {
   const clean = String(modelId || '').trim().toLowerCase();
   const slash = clean.indexOf('/');

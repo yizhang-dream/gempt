@@ -11,15 +11,16 @@ import { readHostFreshRatio } from '../../../core/host-fresh.mjs';
 import { readWarmContext, saveWarmContext } from '../../../core/warm-context.mjs';
 import { upsertRunLineage } from '../../../core/swarm-bus.mjs';
 import { foldCase, normalizeWorkspaceCwd, realOrResolve } from '../../../core/workspace-cwd.mjs';
-import { outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
+import { modelSchema, outputTokensSchema, timeoutSchema } from '../../../core/tool-schemas.mjs';
 import { executeRunPipeline, isInterruptedError } from '../../../core/run-pipeline.mjs';
 import { getSharedBreaker, isAccountLevelQuotaError, isQuotaLimitError, modelBreakerKey, sharesSubscriptionQuotaPool } from '../../../core/runners/circuit-breaker.mjs';
 import {
-  VALID_CONSULT_MODES, normalizeConsultMode, runMultiModelConsultation, selectConsultationModels,
+  VALID_CONSULT_MODES, validateConsultSelection, runMultiModelConsultation, selectConsultationModels,
 } from '../../../core/consensus.mjs';
+import { validateExplicitModel } from '../../../core/magpie.mjs';
 import { syncEconomistExecution } from '../../../core/economist-telemetry.mjs';
 import {
-  CLI_CHOICES, EFFORT_RANK, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, effectiveIsolation, getApprovalPolicy, getExecSandboxConfig,
+  CLI_CHOICES, codexAppServerExtraArgs, configuredConsultTimeoutSec, configuredMaxFreshTokens, effectiveIsolation, getApprovalPolicy, getExecSandboxConfig,
   getWorkSplit, sessionPolicyHost, withDispatchPolicy, checkWorkSplitDispatch,
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
@@ -30,7 +31,7 @@ import {
   resolveExcludedTokens, resolveMagpieApiKey, resolveMagpieConfigDir, resolveSessionsDir,
   sessionGoal,
 } from '../backend.mjs';
-import { buildEscalationSuggestion, effortTimeoutFloor, isAstraModel, resolveExecTimeoutSec, resolveModelEffortProfile } from '../routing.mjs';
+import { buildEscalationSuggestion, effortTimeoutFloor, resolveExecTimeoutSec } from '../routing.mjs';
 import {
   CONSULT_SYSTEM_PROMPT, CONSULT_TIERS, EXEC_STRIP_ENV, SANDBOX_RANK,
   VALID_API_MODES, VALID_EFFORTS_SET,
@@ -163,6 +164,7 @@ export function createExecutionTools({
           host_conversation_id: WORKLOAD.schema.properties.host_conversation_id,
           goal: { type: 'string', description: 'Clear statement of what the collaborator should solve, critique, summarize, or decide.' },
           gemini_family: WORKLOAD.schema.properties.gemini_family,
+          model: modelSchema,
           tier: { type: 'string', enum: CONSULT_TIERS, description: 'Target tier (chore, sonnet, opus, fable). Omit for the current Gemini pairing or configured default tier.' },
           escalate: { type: 'boolean', description: 'For opus tier: escalate from Sol to Astra and bump reasoning effort.' },
           context: { type: 'string', description: 'Verified facts, observations, error messages, and current state.' },
@@ -190,10 +192,8 @@ export function createExecutionTools({
       async execute(args = /** @type {Record<string, any>} */ ({}), callCtx = /** @type {Record<string, any>} */ ({})) {
         const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
         if (!goal) throw new Error('goal is required and must be a non-empty string.');
-        const consultMode = normalizeConsultMode(args?.mode);
-        if (args?.models !== undefined && !Array.isArray(args.models)) {
-          throw new Error('Invalid models: expected an array of model IDs.');
-        }
+        const consultMode = validateConsultSelection(args);
+        validateExplicitModel(args.model);
         const explicitModels = Array.isArray(args?.models)
           ? args.models.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim())
           : [];
@@ -425,14 +425,15 @@ export function createExecutionTools({
 
         const rawCandidates = [resolved.model, ...(resolved.fallbackModels || [])].filter(Boolean);
         const primaryModel = rawCandidates[0] || resolved.model;
-        const primarySnap = !args.model && sharedBreaker.isOpen(modelBreakerKey(primaryModel))
+        const pinnedModel = resolved.tier === 'explicit';
+        const primarySnap = !pinnedModel && sharedBreaker.isOpen(modelBreakerKey(primaryModel))
           ? sharedBreaker.snapshot?.(modelBreakerKey(primaryModel))
           : null;
         const primaryAccountQuotaOpen = Boolean(primarySnap?.reason === 'quota_limit' && isAccountLevelQuotaError(primarySnap?.lastError));
         const candidates = [];
         const skippedCooldown = [];
         for (const cand of rawCandidates) {
-          if (!args.model && sharedBreaker.isOpen(modelBreakerKey(cand))) {
+          if (!pinnedModel && sharedBreaker.isOpen(modelBreakerKey(cand))) {
             skippedCooldown.push(cand);
             continue;
           }
@@ -498,6 +499,9 @@ export function createExecutionTools({
           }
         }
         if (!reply) throw lastErr || new Error('All consult candidates failed.');
+        if (pinnedModel && reply.servedModel && reply.servedModel !== usedModel) {
+          warnings.push(`Requested model '${usedModel}', but Magpie reported '${reply.servedModel}'.`);
+        }
         if (reply.warning) warnings.push(reply.warning);
         const reasoningBudgetWarning = emptyReasoningBudgetWarning(reply, effort, maxTokens);
         if (reasoningBudgetWarning) warnings.push(reasoningBudgetWarning);
@@ -526,7 +530,7 @@ export function createExecutionTools({
           prompt_cache_key: cacheKey,
           work_split: workSplit, access: 'inspect',
           tier: resolved.tier,
-          model: reply.servedModel || usedModel,
+          model: pinnedModel ? usedModel : reply.servedModel || usedModel,
           reasoning_effort: effort,
           cwd,
           agent,
@@ -592,6 +596,7 @@ export function createExecutionTools({
           host_conversation_id: WORKLOAD.schema.properties.host_conversation_id,
           cwd: { type: 'string', description: 'Target workspace directory (cannot be /, ~, ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/magpie, ~/.config/gempt).' },
           gemini_family: WORKLOAD.schema.properties.gemini_family,
+          model: modelSchema,
           tier: { type: 'string', enum: TIER_ORDER, description: 'Target tier (sonnet, opus, fable). Omit for the current Gemini pairing or configured default tier.' },
           escalate: { type: 'boolean', description: 'For opus tier: escalate from Sol to Astra and bump reasoning effort.' },
           context: { type: 'string', description: 'Verified files, symbols, design choices, and current state.' },
@@ -623,6 +628,7 @@ export function createExecutionTools({
         const goal = typeof args?.goal === 'string' ? args.goal.trim() : '';
         if (!goal) throw new Error('goal is required and must be a non-empty string.');
 
+        validateExplicitModel(args.model);
         if (!execRunFile) {
           return startNativeRun({
             args, agent: callingAgent(callCtx), env,
@@ -746,68 +752,22 @@ export function createExecutionTools({
         const rawEconomistDecision = economistDecision
           ?? (execRunFile ? readJsonSafe(execRunFile)?.economist_decision : null)
           ?? null;
-        const explicitCallerPin = typeof callerPinnedOpt === 'boolean'
-          ? callerPinnedOpt
-          : (typeof rawEconomistDecision?.caller_pinned === 'boolean'
-            ? rawEconomistDecision.caller_pinned
-            : (typeof args.caller_pinned === 'boolean' ? args.caller_pinned : null));
-        const callerPinned = explicitCallerPin !== null
-          ? explicitCallerPin
-          : Boolean(
-              (typeof args.model === 'string' && args.model.trim())
-              || (typeof args.tier === 'string' && args.tier.trim())
-              || (typeof args.gemini_family === 'string' && args.gemini_family.trim())
-              || (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim()),
-            );
-        const economistDeferBaseline = new Set([
-          'fresh_baseline', 'complexity_requires_baseline', 'caller_pinned_fresh', 'economist_disabled',
-        ]);
-        const economistActive = Boolean(
-          rawEconomistDecision
-          && rawEconomistDecision.mode === 'active'
-          && !callerPinned
-          && rawEconomistDecision.applied_action === 'fresh'
-          && !economistDeferBaseline.has(rawEconomistDecision.reason),
-        );
-        let effectiveTier = resolved.tier;
-        let effort = resolved.effort;
-        let economistRouted = false;
-
-        if (economistActive) {
-          const ecoModel = typeof rawEconomistDecision.selected_model === 'string' ? rawEconomistDecision.selected_model.trim() : '';
-          if (ecoModel && ecoModel !== targetModel && isPairingModelId(ecoModel)
-              && !sharedBreaker.isOpen(modelBreakerKey(ecoModel))
-              && execRunner(requestedCli, ecoModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun }).ok) {
-            targetModel = ecoModel;
-            economistRouted = true;
-          }
-          const ecoEffort = typeof rawEconomistDecision.selected_effort === 'string'
-            ? rawEconomistDecision.selected_effort.trim().toLowerCase() : '';
-          if (ecoEffort && VALID_EFFORTS_SET.has(ecoEffort)) {
-            const profile = resolveModelEffortProfile(targetModel, runtime.cfg?.routing_policy?.model_effort_profiles);
-            let clamped = ecoEffort;
-            if (profile?.min && EFFORT_RANK[clamped] < EFFORT_RANK[profile.min]) clamped = profile.min;
-            if (profile?.max && EFFORT_RANK[clamped] > EFFORT_RANK[profile.max]) clamped = profile.max;
-            if (isAstraModel(targetModel) && EFFORT_RANK[clamped] < EFFORT_RANK.medium) clamped = 'medium';
-            if (clamped !== effort) {
-              effort = clamped;
-              economistRouted = true;
-            }
-          }
-          const ecoTier = typeof rawEconomistDecision.selected_tier === 'string'
-            ? rawEconomistDecision.selected_tier.trim().toLowerCase() : '';
-          if (ecoTier && CONSULT_TIERS.includes(ecoTier) && ecoTier !== effectiveTier) {
-            effectiveTier = ecoTier;
-            economistRouted = true;
-          }
-        }
-
+        const effectiveTier = resolved.tier;
+        const effort = resolved.effort;
         let quotaFailover = null;
-        if (!args.model && sharedBreaker.isOpen(modelBreakerKey(targetModel))) {
+        if (resolved.tier !== 'explicit' && sharedBreaker.isOpen(modelBreakerKey(targetModel))) {
           const targetSnap = sharedBreaker.snapshot?.(modelBreakerKey(targetModel));
           const isAccountQuotaOpen = Boolean(targetSnap?.reason === 'quota_limit' && isAccountLevelQuotaError(targetSnap?.lastError));
           const excluded = resolveExcludedTokens(runtime.cfg);
-          const fallbacks = (resolved.fallbackModels || []).filter((fb) => {
+          // Recheck live quota before using a recommendation from a queued or older worker packet.
+          const pinned = callerPinnedOpt ?? args.caller_pinned ?? rawEconomistDecision?.caller_pinned
+            ?? Boolean(args.gemini_family || args.tier || args.reasoning_effort);
+          const recommended = !pinned && rawEconomistDecision?.mode === 'active'
+            && (rawEconomistDecision.reason === 'quota_breaker_failover'
+              || rawEconomistDecision.handoff_packet?.reason === 'quota_breaker_failover')
+            ? rawEconomistDecision.selected_model : null;
+          const pool = targetSnap?.reason === 'quota_limit' ? [recommended, ...resolved.fallbackModels] : [];
+          const fallbacks = pool.filter((fb) => {
             const clean = String(fb || '').trim();
             return clean && clean !== targetModel && isPairingModelId(clean)
               && !excluded.some((tok) => clean.toLowerCase().includes(tok))
@@ -941,7 +901,7 @@ export function createExecutionTools({
             canResumeRunner ? priorHasDynamicBoardTools : explicitWorker } : {}),
           title: explicitTitle(args.title) || (priorSession ? normalizeTitle(priorSession.title, sessionGoal(priorSession), workdir) : title),
           host_conversation_id: hostId, policy_conversation_id: policyHost,
-          paired_model: paired, session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: effectiveTier, model: targetModel,
+          paired_model: paired ? targetModel : '', session_id: sessionId, mode: 'exec', cli: resolvedCli, tier: effectiveTier, model: targetModel,
           work_split: getWorkSplit(runtime.cfg), access,
           reasoning_effort: effort, cwd: workdir, sandbox: effectiveSandbox, gateway: runtime.baseUrl, agent,
           ...(worktreePath ? { worktree_path: worktreePath, source_cwd: sourceCwd, worktree_pruned_at: null, pruned_worktree_path: null } : {}),
@@ -973,15 +933,9 @@ export function createExecutionTools({
           && forkSourceHasCua === cuaEnabledForRun
           && typeof parentId === 'string' && parentId.trim()
           ? { id: parentId, prompt: nativeForkPrompt } : null;
-        const effectiveRoute = baseEffectiveRoute
-          ? {
-              ...baseEffectiveRoute,
-              model: targetModel,
-              effort,
-              tier: effectiveTier,
-              ...(quotaFailover ? { source: 'quota_failover' } : (economistActive ? { source: 'economist' } : {})),
-            }
-          : { model: targetModel, effort, tier: effectiveTier, source: quotaFailover ? 'quota_failover' : (economistActive ? 'economist' : 'tier_default') };
+        const effectiveRoute = quotaFailover
+          ? { ...baseEffectiveRoute, model: targetModel, source: 'quota_failover' }
+          : baseEffectiveRoute;
         const requestedSettings = { ...isolation, requested_effort: args.reasoning_effort || effort || null, requested_sandbox: requestedSandbox,
           effective_sandbox: effectiveSandbox, effective_effort: effort, effective_route: effectiveRoute,
           ...(quotaFailover ? { quota_failover: quotaFailover } : {}),

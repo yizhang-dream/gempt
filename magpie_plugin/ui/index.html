@@ -257,8 +257,7 @@
                   <option value="active">主动路由（active）</option>
                   <option value="shadow">影子观测（shadow）</option>
                   <option value="off">关闭（off）</option>
-                </select><span class="control-hint">按缓存粘性与上下文成本自动选择续跑、分叉、压缩或新开会话。</span></label>
-                <label class="advanced-field advanced-checkbox"><input id="utility-use-classifier" type="checkbox"> <span>启用 Chore 模型分类器（默认关闭）</span><span class="control-hint">开启后调用免费 Utility 模型辅助判断复杂度与路由，失败自动回退规则引擎。</span></label>
+                </select><span class="control-hint">根据缓存和上下文选择续跑、分叉、压缩或新开会话，不自动降档。</span></label>
               </fieldset>
               <fieldset>
                 <legend>执行 CLI 与超时</legend>
@@ -378,7 +377,7 @@
         <article id="economist-card" class="surface economist-card">
           <header class="card-head">
             <div class="card-head-left">
-              <span id="economist-heading" class="section-eyebrow">Economist 路由与缓存 ROI</span>
+              <span id="economist-heading" class="section-eyebrow">Economist 会话与缓存</span>
               <span id="economist-mode-badge" class="inline-state-badge" data-tone="ok">主动路由 · active</span>
             </div>
             <div id="economist-ranges" class="token-ratio-ranges" role="group" aria-label="Economist 统计时间范围">

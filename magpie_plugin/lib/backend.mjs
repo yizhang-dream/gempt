@@ -296,7 +296,7 @@ export function readEconomics({ range = '7d', limit = 25, configPath, sessionsDi
     ...policy.fields,
     ...analytics,
     economist: getEconomistConfig(policy.config),
-    classifier_enabled: Boolean(policy.config?.utility?.use_as_classifier ?? DEFAULT_UTILITY.use_as_classifier),
+    classifier_enabled: false,
     settings_scope: policy.fields.scope,
   };
 }

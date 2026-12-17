@@ -243,6 +243,16 @@ export function resolveMagpieApiKey(cfg, targetUrl = '', { allowLocalFallback = 
   return discoverLocalMagpieClientKey() || 'magpie';
 }
 
+export function validateExplicitModel(model, cfg = undefined) {
+  if (model === undefined) return;
+  if (!isPairingModelId(model) || !/^[^\s/,]+(?:\/[^\s/,]+)+$/u.test(model)) {
+    throw new Error('Invalid model. Expected a non-empty provider/id string without whitespace or control characters.');
+  }
+  if (resolveExcludedTokens(cfg).some(token => model.toLowerCase().includes(token))) {
+    throw new Error('The requested model is excluded by the routing policy.');
+  }
+}
+
 export function resolveExcludedTokens(cfg) {
   const tokens = new Set();
   for (const part of String(process.env.GEMPT_EXCLUDED_MODELS || '').split(',')) {

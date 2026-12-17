@@ -31,7 +31,7 @@ GemPT v1.0.2（Node `>= 22.13.0`）提供 `gpt_swarm`、`gpt_board`、`gpt_run`�
 ### Coordinator 护栏与 Economist 缓存纪律
 
 - **最小工位 + 证据交接**：按需扩编，任务单写清交付、约束与验收；交接仅列变更路径、验收结果、剩余风险，用 `#seq` 引用上下文。
-- **缓存粘性与 Economist 路由**：同线程复用目标 96%+ 缓存命中。默认开启 `economist`（`active` / `shadow` / `off`），按成本方程在 `continue`、检查点 `fork`（含失败/中断回滚）、`compact`（观察掩蔽）与低配 `fresh` 间自动择优；可用 `gempt economics` 查看 ROI 与 Shadow Telemetry，用 `gempt compact-db` 压缩膨胀 `runs.sqlite`。
+- **缓存粘性与 Economist 路由**：同线程复用目标 96%+ 缓存命中。默认开启 `economist`（`active` / `shadow` / `off`），按缓存和上下文在 `continue`、检查点 `fork`（含失败/中断回滚）、`compact`（观察掩蔽）与新开 `fresh` 间选择。不因成本降低模型、档位或思考强度。可用 `gempt economics` 查看 ROI 与 Shadow Telemetry，用 `gempt compact-db` 压缩膨胀 `runs.sqlite`。
 
 ### 6 档工作分工
 
@@ -46,9 +46,9 @@ GemPT v1.0.2（Node `>= 22.13.0`）提供 `gpt_swarm`、`gpt_board`、`gpt_run`�
 
 ### 配对与思考强度
 
-派单沿用当前 Gemini 家族（可传 `gemini_family`）；杂活走 `/gempt-chore`（`gpt_ask(tier="chore")`）。
+非 Autopilot 模式下可用 `gpt_swarm(action="models", all=true)` 查看模型列表。派单时在 `gpt_run`、单模型 `gpt_ask` 或 `gpt_swarm` 直接传 `model="provider/id"`。省略时沿用面板的 Gemini 家族配对或 Magpie 发现的订阅模型，遇到 429 配额限制可切换备用模型。杂活走 `/gempt-chore`（`gpt_ask(tier="chore")`）。
 
-- **`auto_effort: true`（默认）**：首轮按任务风险在 `low..xhigh` 自动定档，受 `model_effort_profiles` 约束（`step/*` 封顶 `high`，`astra` 保底 `medium`/`high`）；`resume` 锁档，禁中途加码；禁用 `ultra` 与高思考扇出。
+- **`auto_effort: true`（默认）**：仅调整思考强度，不切换模型。首轮按任务风险在 `low..xhigh` 自动定档，受 `model_effort_profiles` 约束（`step/*` 封顶 `high`，`astra` 保底 `medium`/`high`）；`resume` 锁档，禁中途加码；禁用 `ultra` 与高思考扇出。
 - **首遇校准与升级**：新模型先简短调研推荐档位及高档退化边界，结合回执 `tokens_per_sec`、`reasoning_tokens` 校准并沉淀；失败/超时需调档时省略 `session_id` 新开线程传 `effort`。固定档位存 `routing_policy.mcp_effort`。
 
 ## 3. 任务单协议

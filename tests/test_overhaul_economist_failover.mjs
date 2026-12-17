@@ -23,7 +23,9 @@ import {
   syncEconomistExecution,
   updateEconomistActualUsage,
 } from '../core/economist-telemetry.mjs';
+import { handleTool, TOOLS } from '../core/mcp-server.mjs';
 import { evaluateEconomist } from '../core/economist.mjs';
+import { saveHandoffPacket } from '../core/handoff-packet.mjs';
 import {
   DEFAULT_FALLBACK_PRICE,
   estimateUsageCostUsd,
@@ -56,11 +58,9 @@ if (process.argv.includes('--help')) {
   console.log('--effort --output-format --input-format --include-partial-messages');
   process.exit(0);
 }
-if (${JSON.stringify(captureFile)}) {
-  writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(process.argv));
-}
 const rl = createInterface({ input: process.stdin });
 for await (const _line of rl) {
+  if (${JSON.stringify(captureFile)}) writeFileSync(${JSON.stringify(captureFile)}, _line);
   console.log(JSON.stringify({
     type: 'result',
     subtype: 'success',
@@ -75,7 +75,165 @@ for await (const _line of rl) {
 `, { mode: 0o755 });
 }
 
-test('P0 #4: ambient hostContext.gemini_family does NOT disable Economist downgrades, while explicit pins are respected and phantom savings are eliminated', async (t) => {
+test('MCP model overrides reach the worker, run receipt, session and single-model consult', async (t) => {
+  for (const name of ['gpt_run', 'gpt_ask']) {
+    assert.equal(TOOLS.find(tool => tool.name === name).inputSchema.properties.model.type, 'string');
+  }
+  const root = makeTempDir(t, 'gempt-direct-model-');
+  const cwd = join(root, 'repo');
+  mkdirSync(cwd);
+  const sessionsDir = join(root, 'sessions');
+  const configPath = join(root, 'config', 'config.json');
+  mkdirSync(join(root, 'config'));
+  const fakeClaude = join(root, 'claude');
+  writeFakeClaude(fakeClaude);
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    requests.push(body.model);
+    res.setHeader('Content-Type', 'application/json');
+    const served = body.model === 'group/alias' ? 'claude/sonnet' : body.model;
+    res.end(JSON.stringify({ id: 'direct', model: served, output_text: 'ok' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  writeFileSync(configPath, JSON.stringify({
+    magpie: { base_url: `http://127.0.0.1:${server.address().port}`, api_key: 'mock' },
+    execution: { default_cli: 'claude', cli_paths: { claude: fakeClaude } },
+    routing_policy: { work_split: 'balanced', pairings: { neon: 'claude/sonnet' } },
+  }));
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_EXEC_POOL: '1' };
+  const model = 'claude/opus';
+  const args = { goal: 'Check README', gemini_family: 'neon', cwd, model };
+  const breaker = getSharedBreaker(sessionsDir);
+  breaker.recordQuotaLimit(modelBreakerKey(model), '429 rate limit');
+  const ask = await handleTool('gpt_ask', { ...args, tier: 'chore' }, env);
+  const answer = JSON.parse(ask.content[0].text);
+  assert.deepEqual(requests, [model]);
+  assert.equal(answer.model, model);
+  assert.equal(answer.tier, 'explicit');
+  const session = id => JSON.parse(readFileSync(join(sessionsDir, id + '.json'), 'utf8'));
+  assert.equal(session(answer.session_id).model, model);
+  breaker.recordQuotaLimit(modelBreakerKey(model), '429 rate limit');
+  await handleTool('gpt_ask', { goal: 'Continue', session_id: answer.session_id }, env);
+  await handleTool('gpt_ask', { goal: 'Change model', session_id: answer.session_id, model: 'claude/next' }, env);
+  assert.deepEqual(requests, [model, model, 'claude/next']);
+  const alias = JSON.parse((await handleTool('gpt_ask', { ...args, model: 'group/alias' }, env)).content[0].text);
+  assert.equal(alias.model, 'claude/sonnet');
+  assert.match(alias.warnings.join(' '), /group\/alias.*claude\/sonnet/);
+  assert.equal(session(alias.session_id).model, 'group/alias');
+
+  let packet;
+  const launchDetachedImpl = async (_exe, argv) => {
+    packet = JSON.parse(readFileSync(argv[argv.indexOf('--packet') + 1], 'utf8'));
+    return { pid: process.pid, unref() {} };
+  };
+  const run = await handleTool('gpt_run', { ...args, gemini_family: undefined, access: 'inspect', cli: 'claude', wait_sec: 0 }, env, { launchDetachedImpl });
+  const receipt = JSON.parse(run.content[0].text);
+  assert.equal(receipt.model, model);
+  assert.equal(packet.args.model, model);
+  assert.equal(packet.record.tier, 'explicit');
+  assert.equal(packet.host.callerPinned, true);
+  assert.equal(packet.record.economist_decision.selected_model, model);
+  assert.equal(readRun(receipt.run_id, sessionsDir).model, model);
+  getSharedBreaker(sessionsDir).recordQuotaLimit(modelBreakerKey(model), '429 rate limit');
+  const tools = createExecutionTools({ ...packet.host, env, execRunFile: packet.file, newExecSession: receipt.session_id });
+  const result = await tools.exec.execute({ ...packet.args, run_id: receipt.run_id });
+  assert.equal(result.model, model);
+  assert.equal(result.effective_route.source, 'explicit_model');
+  assert.equal(session(receipt.session_id).model, model);
+  assert.equal(compactRunReceipt(readRun(receipt.run_id, sessionsDir)).model, model);
+});
+
+test('Explicit model validation rejects invalid, excluded and conflicting selections before dispatch', async (t) => {
+  const root = makeTempDir(t, 'gempt-model-validation-');
+  const cwd = join(root, 'repo');
+  mkdirSync(cwd);
+  const sessionsDir = join(root, 'sessions');
+  mkdirSync(join(root, 'config'));
+  const configPath = join(root, 'config', 'config.json');
+  const cfg = { routing_policy: { work_split: 'balanced', excluded_models: ['BLOCKED'] } };
+  writeFileSync(configPath, JSON.stringify(cfg));
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_EXEC_POOL: '1' };
+  let launches = 0;
+  const options = { configPath, sessionsDir, env, launchDetachedImpl: () => { launches++; throw new Error('Unexpected launch'); } };
+  const tools = createExecutionTools({ ...options, options: { exec: true } });
+  const ask = args => handleTool('gpt_ask', args, env);
+  const run = args => handleTool('gpt_run', args, env, options);
+  const dispatch = args => dispatchRun(args, options);
+  const target = args => resolveGptTarget({ cfg }, args, null);
+  const args = { goal: 'Validate selection', cwd, access: 'inspect', background: true };
+  for (const model of [null, 42, {}, '', '   ', 'missing-provider', '/id', 'vendor/', 'vendor/a b', 'vendor/a\nb', 'vendor/a\0', 'vendor/blocked-v2']) {
+    const expected = model === 'vendor/blocked-v2' ? /excluded/i : /invalid model/i;
+    for (const call of [run, dispatch, ask, tools.consult.execute, tools.exec.execute, target]) {
+      await assert.rejects(call({ ...args, model }), expected);
+    }
+  }
+  for (const call of [ask, tools.consult.execute]) {
+    for (const models of [[], ['vendor/other']]) {
+      await assert.rejects(call({ ...args, model: 'vendor/pin', models }), /model or models/i);
+    }
+    for (const mode of ['consensus', 'codereview', 'challenge']) {
+      await assert.rejects(call({ ...args, model: 'vendor/pin', mode }), /models: .*mode: "consult"/);
+    }
+  }
+  assert.equal(launches, 0);
+  assert.equal(existsSync(join(sessionsDir, 'runs')), false);
+});
+
+test('429 failover in a new workspace never carries another repository into the worker prompt', async (t) => {
+  const root = makeTempDir(t, 'gempt-handoff-isolation-');
+  const sessionsDir = join(root, 'sessions');
+  mkdirSync(join(root, 'config'));
+  const configPath = join(root, 'config', 'config.json');
+  const repoA = join(root, 'repo-a');
+  const cwd = join(root, 'repo-b');
+  mkdirSync(repoA);
+  mkdirSync(cwd);
+  const captureFile = join(root, 'prompt');
+  const fakeClaude = join(root, 'claude');
+  writeFakeClaude(fakeClaude, { captureFile });
+  const cfg = {
+    execution: { default_cli: 'claude', cli_paths: { claude: fakeClaude } },
+    routing_policy: { default_tier: 'opus', work_split: 'balanced' },
+    tiers: { opus: { consult_model: 'claude/opus', exec_model: 'claude/opus', fallback_models: ['claude/sonnet'] } },
+    economist: { enabled: true, mode: 'active' },
+  };
+  writeFileSync(configPath, JSON.stringify(cfg));
+  const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_EXEC_POOL: '1' };
+  assert.ok(saveHandoffPacket(sessionsDir, { cwd: repoA, goal: 'PRIVATE_REPO_A', summary: 'PRIVATE_REPO_A' }));
+  getSharedBreaker(sessionsDir).recordQuotaLimit(modelBreakerKey('claude/opus'), '429 rate limit');
+  const unscoped = await evaluateEconomist({ cfg, sessionsDir, goal: 'No workspace', target: { model: 'claude/opus', tier: 'opus' } });
+  assert.equal(unscoped.reason, 'quota_breaker_failover');
+  assert.equal(unscoped.handoff_packet, null);
+  let packet;
+  const launchDetachedImpl = async (_exe, argv) => {
+    packet = JSON.parse(readFileSync(argv[argv.indexOf('--packet') + 1], 'utf8'));
+    return { pid: process.pid, unref() {} };
+  };
+  const dispatch = () => dispatchRun({
+    goal: 'Review repo B', cwd, access: 'inspect', cli: 'claude', background: true,
+  }, { configPath, sessionsDir, env, launchDetachedImpl, returnRecord: true });
+  const run = await dispatch();
+  assert.equal(run.economist_decision.reason, 'quota_breaker_failover');
+  assert.equal(run.economist_decision.handoff_packet, null);
+  assert.doesNotMatch(JSON.stringify(packet), /PRIVATE_REPO_A/);
+  const worker = createExecutionTools({ ...packet.host, env, execRunFile: packet.file, newExecSession: run.session_id });
+  const out = await worker.exec.execute({ ...packet.args, run_id: run.run_id });
+  assert.equal(out.model, 'claude/sonnet');
+  const prompt = readFileSync(captureFile, 'utf8');
+  assert.match(prompt, /Review repo B/);
+  assert.doesNotMatch(prompt, /PRIVATE_REPO_A|Portable Cross-CLI Handoff Packet/);
+
+  // A matching packet must still be discoverable without a prior run candidate.
+  assert.ok(saveHandoffPacket(sessionsDir, { cwd, goal: 'LOCAL_REPO_B', summary: 'LOCAL_REPO_B' }));
+  const local = await dispatch();
+  assert.match(local.economist_decision.handoff_packet.prompt, /LOCAL_REPO_B/);
+});
+
+test('Ambient pairing stays intact and explicit family pins are recorded without phantom savings', async (t) => {
   const root = makeTempDir(t, 'gempt-overhaul-econ-');
   const cwd = join(root, 'repo');
   const sessionsDir = join(root, 'sessions');
@@ -120,7 +278,7 @@ test('P0 #4: ambient hostContext.gemini_family does NOT disable Economist downgr
   };
   const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_EXEC_POOL: '1' };
 
-  // 1. Unpinned dispatch with ambient gemini_family='neon' MUST allow Economist downgrade AND execute it
+  // Ambient family selects the configured model without setting the explicit pin flag.
   const dispatched = await dispatchRun({
     goal: 'Check simple README typo',
     cwd,
@@ -134,7 +292,7 @@ test('P0 #4: ambient hostContext.gemini_family does NOT disable Economist downgr
   assert.equal(packet.args.gemini_family, 'neon', 'ambient gemini_family still resolves baseline pairing');
   assert.equal(packet.host.callerPinned, false, 'ambient gemini_family must NOT set callerPinned');
   assert.equal(packet.args.caller_pinned, false);
-  assert.equal(dispatched.economist_decision.selected_model, 'claude/sonnet-flash');
+  assert.equal(dispatched.economist_decision.selected_model, 'claude/opus');
   assert.equal(dispatched.economist_decision.selected_effort, 'low');
 
   // Execute the dispatched packet via execution-tools just like exec-worker.mjs does
@@ -145,24 +303,24 @@ test('P0 #4: ambient hostContext.gemini_family does NOT disable Economist downgr
     newExecSession: packet.record.session_id,
   });
   const execOut = await tools.exec.execute({ ...packet.args, run_id: packet.record.run_id });
-  assert.equal(execOut.model, 'claude/sonnet-flash', 'worker must execute Economist-downgraded model despite ambient gemini_family');
-  assert.equal(execOut.reasoning_effort, 'low', 'worker must execute Economist-downgraded effort');
-  assert.equal(execOut.effective_route.source, 'economist');
+  assert.equal(execOut.model, 'claude/opus');
+  assert.equal(execOut.reasoning_effort, 'low');
+  assert.equal(execOut.effective_route.source, 'auto_effort');
 
-  const analyticsAfterDowngrade = queryEconomistAnalytics(sessionsDir, { range: '7d' });
-  const row1 = analyticsAfterDowngrade.recent.find((r) => r.run_id === dispatched.run_id);
-  assert.equal(row1.selected_model, 'claude/sonnet-flash');
+  const analytics = queryEconomistAnalytics(sessionsDir, { range: '7d' });
+  const row1 = analytics.recent.find((r) => r.run_id === dispatched.run_id);
+  assert.equal(row1.selected_model, 'claude/opus');
   assert.equal(row1.selected_effort, 'low');
-  assert.ok(row1.est_savings_tokens > 0);
-  assert.ok(row1.est_savings_usd > 0);
+  assert.equal(row1.est_savings_tokens, 0);
+  assert.equal(row1.est_savings_usd, 0);
 
-  // 2. Explicit tier/model/effort pin sets callerPinned=true and prevents downgrade
+  // Explicit family sets the pin flag even if it matches the ambient family.
   const pinnedRun = await dispatchRun({
     goal: 'Check simple README typo',
     cwd,
     access: 'inspect',
     cli: 'claude',
-    tier: 'opus',
+    gemini_family: 'neon',
     host_conversation_id: 'conv-agy-neon',
     background: true,
   }, { configPath, sessionsDir, env, launchDetachedImpl, returnRecord: true });
@@ -231,10 +389,30 @@ test('P0 #4: ambient hostContext.gemini_family does NOT disable Economist downgr
   const syncedAnalytics = queryEconomistAnalytics(sessionsDir, { range: '7d' });
   const syncedRow = syncedAnalytics.recent.find((r) => r.run_id === blockedRunId);
   assert.equal(syncedRow.selected_model, 'claude/opus', 'telemetry must record TRUE executed model');
-  assert.equal(syncedRow.selected_effort, 'high', 'telemetry must record TRUE executed effort');
+  assert.equal(syncedRow.selected_effort, blockedOut.reasoning_effort, 'telemetry must record TRUE executed effort');
   assert.equal(syncedRow.est_savings_tokens, 0, 'phantom savings must be zeroed when baseline executed');
   assert.equal(syncedRow.est_savings_ratio, 0);
   assert.equal(syncedRow.est_savings_usd, 0);
+
+  // A live 429 is the exception. Use the fallback model but keep the resolved tier and effort.
+  const breaker = getSharedBreaker(sessionsDir);
+  breaker.recordSuccess(modelBreakerKey('claude/sonnet-flash'));
+  breaker.recordQuotaLimit(modelBreakerKey('claude/opus'), '429 rate limit');
+  const quotaRun = await dispatchRun({
+    goal: 'Debug a distributed architecture deadlock',
+    cwd, access: 'inspect', cli: 'claude', fresh: true,
+    host_conversation_id: 'conv-agy-neon', background: true,
+  }, { configPath, sessionsDir, env, launchDetachedImpl, returnRecord: true });
+  const quotaPacket = packets.at(-1);
+  assert.equal(quotaRun.economist_decision.reason, 'quota_breaker_failover');
+  const quotaWorker = createExecutionTools({
+    ...quotaPacket.host, env, execRunFile: quotaPacket.file, newExecSession: quotaRun.session_id,
+  });
+  const quotaOut = await quotaWorker.exec.execute({ ...quotaPacket.args, run_id: quotaRun.run_id });
+  assert.equal(quotaOut.model, 'claude/sonnet-flash');
+  assert.equal(quotaOut.effective_route.source, 'quota_failover');
+  assert.equal(quotaOut.tier, 'paired:neon');
+  assert.equal(quotaOut.reasoning_effort, 'high');
 });
 
 test('P0 #4: work_split_hook scoped guidance omits gemini_family injection hint', (t) => {
@@ -351,6 +529,42 @@ test('P0 #3 + P2 #9: readRun reconciles dead local swarm run to stopped in swarm
   assert.equal(rec2.error_reason, 'verify_incomplete');
   assert.equal(rec2.verify_status, 'failed');
   assert.equal(existsSync(verifyMarker), false, 'readRun must NEVER invoke blocking spawnSync verification');
+});
+
+test('Default tier and Gemini pairing survive high effort and only explicit escalation selects another model', async () => {
+  const cfg = {
+    routing_policy: { default_tier: 'opus', auto_effort: true, pairings: { neon: 'vendor/paired' } },
+    tiers: {
+      opus: { consult_model: 'vendor/ask', exec_model: 'vendor/run', escalate_model: 'vendor/expert', escalate_effort_threshold: 'high' },
+      fable: { consult_model: 'vendor/fable', exec_model: 'vendor/fable' },
+    },
+  };
+  const goal = 'Debug concurrency and distributed architecture';
+  const probe = { codex_models: ['codex/gpt-6.2-sol', 'codex/gpt-6.2-astra'] };
+  const target = async args => (await resolveGptTarget({ cfg, probe }, { goal, ...args }, null)).resolved;
+  for (const args of [{ tier: 'opus' }, { reasoning_effort: 'xhigh' }]) {
+    const route = await target(args);
+    assert.equal(route.model, 'vendor/ask');
+    assert.equal(route.execModel, 'vendor/run');
+    assert.equal(route.effort, 'xhigh');
+    assert.equal(route.escalated, false);
+  }
+  for (const pairing of [undefined, 'default', 'auto']) {
+    cfg.routing_policy.pairings.carbon = pairing;
+    const route = await target({ gemini_family: 'carbon' });
+    assert.equal(route.model, 'codex/gpt-6.2-sol');
+    assert.equal(route.execModel, route.model);
+  }
+  assert.equal((await target({ mcp: true })).model, 'codex/gpt-6.2-sol');
+  assert.equal((await target({ mcp: true, gemini_family: 'neon' })).execModel, 'vendor/paired');
+  assert.equal((await target({ tier: 'opus', escalate: true })).model, 'vendor/expert');
+  assert.equal((await target({ tier: 'fable' })).model, 'vendor/fable');
+  assert.equal((await target({ model: 'vendor/custom', escalate: true })).model, 'vendor/custom');
+  const prior = { tier: 'opus', model: 'vendor/expert', reasoning_effort: 'xhigh' };
+  const resume = await resolveGptTarget({ cfg }, { goal: 'Continue' }, prior);
+  assert.equal(resume.resolved.model, prior.model);
+  assert.equal(resume.resolved.execModel, prior.model);
+  assert.equal(resume.effectiveRoute.model, prior.model);
 });
 
 test('P1 #5: targeting allows subscription-compatible fallback_models in subscription_only mode and gates paid API fallbacks to api_fallback', async () => {
@@ -534,6 +748,9 @@ test('P1 #5: saveCompletedRun updates shared circuit-breaker.json and gpt_ask ch
   const second = await tools.consult.execute({ goal: 'Second question', tier: 'fable' });
   assert.equal(second.model, 'codex/gpt-6.2-sol');
   assert.deepEqual(requestedModels, ['codex/gpt-6.2-sol'], 'gpt_ask must skip model already in sharedBreaker cooldown');
+  requestedModels.length = 0;
+  await assert.rejects(tools.consult.execute({ goal: 'Pinned', model: 'codex/gpt-6.3-astra' }), /429|usage limit/i);
+  assert.deepEqual(requestedModels, ['codex/gpt-6.3-astra']);
 
   // If fallback is also tripped, gpt_ask fails fast with cooldown error without calling gateway
   getSharedBreaker(askSessionsDir).recordQuotaLimit(modelBreakerKey('codex/gpt-6.2-sol'), '429 rate limit');
@@ -782,5 +999,5 @@ test('Competitor Gap #8: configurable USD pricing table & economist-telemetry es
     nowMs,
   });
   assert.ok(decision.est_cost_usd > 0);
-  assert.ok(decision.est_savings_usd > 0);
+  assert.equal(decision.est_savings_usd, 0);
 });

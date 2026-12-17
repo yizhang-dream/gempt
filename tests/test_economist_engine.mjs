@@ -198,7 +198,7 @@ test('config defaults, backward compatibility, validation, and example template'
   // Example config template matches defaults
   const templatePath = new URL('../templates/gempt.config.example.json', import.meta.url);
   const example = JSON.parse(readFileSync(templatePath, 'utf8'));
-  assert.equal(example.utility.use_as_classifier, false);
+  assert.equal(example.utility.use_as_classifier, undefined);
   assert.equal(example.economist.enabled, true);
   assert.equal(example.economist.mode, 'active');
   assert.equal(example.economist.warm_ttl_sec, 300);
@@ -244,7 +244,7 @@ test('applyObservationMasking strips verbose stdout and preserves goals, files, 
   assert.ok(Buffer.byteLength(cjkMasked, 'utf8') <= 256);
 });
 
-test('Economist cost equation selects continue, fork (including failure/interrupt rollback), compact, and fresh with cheaper model/effort', async () => {
+test('Economist cost equation selects continue, fork (including failure/interrupt rollback), compact, and fresh on the resolved route', async () => {
   const nowMs = 1_700_000_000_000;
   const cfg = makeBaseCfg();
   const target = {
@@ -373,42 +373,22 @@ test('Economist cost equation selects continue, fork (including failure/interrup
   assert.ok(resCompact.masked_carryover);
   assert.ok(Buffer.byteLength(resCompact.masked_carryover, 'utf8') <= 4096);
 
-  // 4. Fresh with cheaper model & effort on low-complexity / inspect task when unpinned
-  const resFreshCheap = await evaluateEconomist({
-    goal: 'Check which file defines warm reuse and fix typo in README',
-    access: 'inspect',
-    workspace: 'inherit',
-    target,
-    candidates: [],
-    priorsBySession: new Map(),
-    cfg,
-    nowMs,
-  });
-  assert.equal(resFreshCheap.chosen_action, 'fresh');
-  assert.equal(resFreshCheap.selected_model, 'codex/gpt-6.2-sol');
-  assert.equal(resFreshCheap.selected_effort, 'low');
-  assert.equal(resFreshCheap.selected_tier, 'sonnet');
-  assert.ok(resFreshCheap.est_savings_tokens > 0);
-
-  // Respects Astra medium floor if cheaper Sol is excluded
-  const cfgAstraOnly = makeBaseCfg({
-    routing_policy: { default_tier: 'opus', excluded_models: ['sol'] },
-    tiers: {
-      sonnet: { consult_model: 'codex/gpt-6.2-sol', exec_model: 'codex/gpt-6.2-sol', reasoning_effort: 'medium' },
-      opus: { consult_model: 'codex/gpt-6.2-astra', exec_model: 'codex/gpt-6.2-astra', reasoning_effort: 'high' },
-    },
-  });
-  const resAstraFloor = await evaluateEconomist({
-    goal: 'Simple typo check',
-    access: 'inspect',
-    target: { ...target, effort: 'high' },
-    candidates: [],
-    priorsBySession: new Map(),
-    cfg: cfgAstraOnly,
-    nowMs,
-  });
-  assert.equal(resAstraFloor.selected_model, 'codex/gpt-6.2-astra');
-  assert.equal(resAstraFloor.selected_effort, 'medium');
+  // A cheap fallback, a trivial inspection and soft pressure must never change the route.
+  for (const budgetPressure of [false, true]) {
+    const fresh = await evaluateEconomist({
+      goal: 'Check simple README typo',
+      access: 'inspect',
+      target: { ...target, effort: 'xhigh', fallbackModels: ['codex/gpt-6.2-sol'] },
+      cfg,
+      nowMs,
+      budgetPressure,
+    });
+    assert.equal(fresh.chosen_action, 'fresh');
+    assert.equal(fresh.selected_model, target.model);
+    assert.equal(fresh.selected_effort, 'xhigh');
+    assert.equal(fresh.selected_tier, target.tier);
+    assert.equal(fresh.est_savings_tokens, 0);
+  }
 
   // Respects sharedBreaker open circuit on Sol
   const breaker = new CircuitBreaker({ failureThreshold: 1, cooldownMs: 60_000, now: () => nowMs });
@@ -424,7 +404,7 @@ test('Economist cost equation selects continue, fork (including failure/interrup
     sharedBreaker: breaker,
   });
   assert.equal(resBreaker.selected_model, 'codex/gpt-6.2-astra');
-  assert.equal(resBreaker.selected_effort, 'medium');
+  assert.equal(resBreaker.selected_effort, 'high');
 
   // Respects explicitModel / explicitEffort pins
   const resPinned = await evaluateEconomist({
@@ -490,7 +470,7 @@ test('Economist respects off/opt-out and shadow modes', async () => {
   assert.equal(resShadow.selected_model, 'codex/gpt-6.2-astra');
 });
 
-test('use_as_classifier defaults to false, invokes westlake-a/deepseek-flash when enabled, and falls back safely on error/timeout', async (t) => {
+test('legacy use_as_classifier never invokes a utility model or the gateway', async (t) => {
   const baseInput = {
     goal: 'Check config schema',
     access: 'inspect',
@@ -510,22 +490,9 @@ test('use_as_classifier defaults to false, invokes westlake-a/deepseek-flash whe
   assert.equal(resDefault.classifier.enabled, false);
   assert.equal(resDefault.classifier.used, false);
 
-  // Enabled with mocked local HTTP server (zero live API calls)
-  const server = createServer(async (req, res) => {
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    assert.equal(body.model, 'westlake-a/deepseek-flash');
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({
-      id: 'chatcmpl-mock',
-      model: 'westlake-a/deepseek-flash',
-      choices: [{
-        message: { role: 'assistant', content: '```json\n{"complexity":"low","route_hint":"fresh","suggested_tier":"sonnet"}\n```' },
-        finish_reason: 'stop',
-      }],
-      usage: { prompt_tokens: 50, completion_tokens: 20 },
-    }));
+  const server = createServer((_req, res) => {
+    calls += 1;
+    res.end('{}');
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -537,45 +504,10 @@ test('use_as_classifier defaults to false, invokes westlake-a/deepseek-flash whe
     utility: { model: 'westlake-a/deepseek-flash', api_mode: 'chat', reasoning_effort: 'low', use_as_classifier: true },
   });
   const resMockedHttp = await evaluateEconomist({ ...baseInput, cfg: cfgEnabled });
-  assert.equal(resMockedHttp.classifier.enabled, true);
-  assert.equal(resMockedHttp.classifier.used, true);
-  assert.equal(resMockedHttp.classifier.fallback, false);
-  assert.equal(resMockedHttp.classifier.model, 'westlake-a/deepseek-flash');
-  assert.deepEqual(resMockedHttp.classifier.hint, { complexity: 'low', route_hint: 'fresh', suggested_tier: 'sonnet' });
-
-  // Invalid JSON fallback
-  const badJson = await classifyWithUtilityModel(
-    { ...baseInput, cfg: cfgEnabled },
-    { classifierImpl: async () => 'not valid json at all' },
-  );
-  assert.equal(badJson.used, false);
-  assert.equal(badJson.fallback, true);
-  assert.ok(badJson.error);
-
-  // Error fallback
-  const errCls = await classifyWithUtilityModel(
-    { ...baseInput, cfg: cfgEnabled },
-    { classifierImpl: async () => { throw new Error('gateway 503'); } },
-  );
-  assert.equal(errCls.used, false);
-  assert.equal(errCls.fallback, true);
-  assert.match(errCls.error, /gateway 503/);
-
-  // Timeout fallback
-  const cfgShortTimeout = makeBaseCfg({
-    ...cfgEnabled,
-    economist: { ...DEFAULT_ECONOMIST, classifier_timeout_ms: 30 },
-  });
-  const timeoutRes = await evaluateEconomist(
-    { ...baseInput, cfg: cfgShortTimeout },
-    {
-      classifierImpl: async ({ signal }) => new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-      }),
-    },
-  );
-  assert.equal(timeoutRes.classifier.fallback, true);
-  assert.equal(timeoutRes.chosen_action, 'fresh');
+  const disabled = { enabled: false, used: false, fallback: false, model: null, latency_ms: null, hint: null };
+  assert.deepEqual(resMockedHttp.classifier, disabled);
+  assert.deepEqual(await classifyWithUtilityModel({ cfg: cfgEnabled }, { classifierImpl: () => calls++ }), disabled);
+  assert.equal(calls, 0);
 });
 
 test('economist-telemetry records decisions, updates actual usage, queries analytics, and no-ops safely when disabled', (t) => {
@@ -765,7 +697,7 @@ for await (const line of rl) {
   assert.equal(out.effective_route.source, 'auto_effort');
   assert.equal(existsSync(join(sessionsDir, 'swarm.sqlite')), false);
 
-  // 1b. Fresh active Economist tuning routes selected_model/effort/tier and sets effective_route.source='economist'
+  // 1b. Ignore all three overrides in a pre-upgrade worker packet.
   const runIdFresh = 'd'.repeat(32);
   const runDirFresh = join(sessionsDir, 'runs', runIdFresh);
   const runFileFresh = join(runDirFresh, 'state.json');
@@ -791,17 +723,17 @@ for await (const line of rl) {
   });
 
   const outFresh = await toolsFresh.exec.execute({
-    goal: 'Check simple README typo',
+    goal: 'Diagnose a distributed architecture deadlock',
     cwd,
     cli: 'claude',
     access: 'inspect',
     run_id: runIdFresh,
     host_conversation_id: 'conv-solo',
   });
-  assert.equal(outFresh.model, 'claude/sonnet');
-  assert.equal(outFresh.reasoning_effort, 'low');
-  assert.equal(outFresh.tier, 'sonnet');
-  assert.equal(outFresh.effective_route.source, 'economist');
+  assert.equal(outFresh.model, 'claude/opus');
+  assert.equal(outFresh.reasoning_effort, 'high');
+  assert.equal(outFresh.tier, 'opus');
+  assert.equal(outFresh.effective_route.source, 'auto_effort');
   assert.equal(existsSync(join(sessionsDir, 'swarm.sqlite')), false);
 
   // 2. Summary-fallback fork injects masked_carryover when !nativeFork, and respects pinned model/effort
@@ -1047,7 +979,7 @@ test('dispatchRun end-to-end executes Economist decisions for compact, continue,
   const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_DISABLE_EXEC_POOL: '1' };
   const baseOpts = { configPath, sessionsDir, env, launchDetachedImpl, returnRecord: true };
 
-  // 1. Fresh (no prior candidates) on inspect task -> selects cheaper sonnet@low
+  // 1. Fresh (no prior candidates) on inspect task keeps Opus and its auto effort
   const freshRun = await dispatchRun({
     goal: 'Check simple README typo',
     cwd,
@@ -1057,7 +989,7 @@ test('dispatchRun end-to-end executes Economist decisions for compact, continue,
     background: true,
   }, baseOpts);
   assert.equal(freshRun.economist_decision.applied_action, 'fresh');
-  assert.equal(freshRun.economist_decision.selected_model, 'claude/sonnet-flash');
+  assert.equal(freshRun.economist_decision.selected_model, 'claude/opus');
   assert.equal(freshRun.economist_decision.selected_effort, 'low');
   assert.equal(packets.at(-1).host.economistDecision.applied_action, 'fresh');
 

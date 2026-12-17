@@ -528,7 +528,9 @@ test('gpt_ask forwards explicit effort and SessionStart banner reports effort=au
   writeFileSync(configPath, JSON.stringify({
     version: 1,
     magpie: { base_url: `http://127.0.0.1:${port}`, api_key: 'k' },
-    routing_policy: { work_split: 'assist', pairings: { neon: 'step/step-5' } },
+    routing_policy: { work_split: 'assist', pairings: { neon: 'step/step-5', carbon: 'other/large' } },
+    tiers: { opus: { exec_model: 'other/large', consult_model: 'other/consult' } },
+    utility: { model: 'util/chore' },
   }));
   const env = { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, MAGPIE_CONFIG_DIR: join(dir, 'magpie') };
 
@@ -550,4 +552,9 @@ test('gpt_ask forwards explicit effort and SessionStart banner reports effort=au
   });
   const banner = JSON.parse(hookOut).injectSteps[0].systemMessage.systemMessage;
   assert.match(banner, /\[effort=auto, model=step\/step-5\]/);
+  assert.match(banner, /model="\.\.\." on gpt_run\/gpt_ask\/gpt_swarm/);
+  assert.match(banner, /Options: other\/large, other\/consult, util\/chore\./);
+  assert.match(banner, /gpt_swarm\(action="models", all=true\)/);
+  assert.equal(banner.split('step/step-5').length, 2);
+  assert.ok(banner.length < 900);
 });
