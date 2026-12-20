@@ -17,6 +17,7 @@ import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, VALID_EFFORTS, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch, workSplitBypass } from './config.mjs';
+import { computeCodexWorkerCeiling } from './codex-guard.mjs';
 import { readDispatchContext, readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
@@ -462,13 +463,21 @@ function resolvePendingCallId(worker, sessionsDir, readRunImpl) {
   return null;
 }
 
-function workerSlots(cfg, configPath, hostConversationId) {
+function workerSlots(cfg, configPath, hostConversationId, { magpieConfigDir, env, model, cli } = /** @type {Record<string, any>} */ ({})) {
   const policy = getConcurrencyPolicy(cfg);
   const state = hostConversationId && readJsonSafe(hookStatePath(configPath, hostConversationId));
   const bypass = state?.parallel_bypass;
   const parallelOverride = bypass?.active === true && (!bypass.host_turn || bypass.host_turn === state.turn_key) && typeof bypass.at === 'number' && Date.now() / 1000 - bypass.at <= 900;
-  return { concurrencyId: policy.id, maxActiveWorkers: parallelOverride ? Infinity : policy.max_active_workers,
-    maxDepth: parallelOverride ? Math.max(1, policy.max_depth) : policy.max_depth };
+  const baseMax = parallelOverride ? Infinity : policy.max_active_workers;
+  const codexCeiling = parallelOverride
+    ? { applied: false, maxActiveWorkers: baseMax }
+    : computeCodexWorkerCeiling({ cfg, baseMaxWorkers: baseMax, magpieConfigDir, env, model, cli });
+  return {
+    concurrencyId: policy.id,
+    maxActiveWorkers: codexCeiling.maxActiveWorkers,
+    maxDepth: parallelOverride ? Math.max(1, policy.max_depth) : policy.max_depth,
+    ...(codexCeiling.applied ? { codexCeiling } : {}),
+  };
 }
 
 function parentOf(worker) {
@@ -646,7 +655,7 @@ export async function progressDependencies(swarmId, options = /** @type {Record<
   const overview = await getSwarmOverview(swarmId, { sessionsDir: ctx.sessionsDir, messageLimit: 0 });
   if (!overview) return [];
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), overview.swarm.host_conversation_id);
-  const slots = workerSlots(cfg, ctx.configPath, overview.swarm.host_conversation_id || ctx.hostConversationId);
+  const slots = workerSlots(cfg, ctx.configPath, overview.swarm.host_conversation_id || ctx.hostConversationId, { magpieConfigDir: ctx.magpieConfigDir, env: ctx.env });
   const progressed = [];
   let roster = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
   for (let round = 0; round <= roster.length; round += 1) {
@@ -839,7 +848,7 @@ export async function routeBoardDeliveries(swarmId, options = /** @type {Record<
       try {
         claimed = await claimWorkerWake(swarmId, worker, { state: 'working', parked_on: null, error: null, run_id: runId },
           { sessionsDir: ctx.sessionsDir, replacingInactiveRun: currentState !== worker.state,
-            ...workerSlots(cfg, ctx.configPath, swarm.host_conversation_id) });
+            ...workerSlots(cfg, ctx.configPath, swarm.host_conversation_id, { magpieConfigDir: ctx.magpieConfigDir, env: ctx.env, model: runtime.model, cli: runtime.cli }) });
       } catch (error) {
         deliveries.push({ worker: worker.name, mode: 'wake_skipped', seqs, reason: error.message });
         continue;
@@ -1324,7 +1333,7 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
     const runIds = specs.map(() => randomUUID().replaceAll('-', ''));
     const rosterBeforeAdd = await listRoster(swarmId, { sessionsDir: ctx.sessionsDir });
     await prepareWorkerDependencies({ specs, runIds, dependsOn, roster: rosterBeforeAdd, ctx, swarmId });
-    const slots = workerSlots(cfg, ctx.configPath, policyHost);
+    const slots = workerSlots(cfg, ctx.configPath, policyHost, { magpieConfigDir: ctx.magpieConfigDir, env: ctx.env, model, cli });
     const readySeats = specs.filter((spec) => !dependsOn.length && isRegularWorker({ role: roleOf(spec.name) })).length;
     const baseDependencyMeta = dependsOn.length ? {
       depends_on: dependsOn,
@@ -1486,7 +1495,7 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
       run_id: runId,
       parked_on: null,
       error: null,
-    }, { ...storage, ...workerSlots(cfg, ctx.configPath, policyHost) });
+    }, { ...storage, ...workerSlots(cfg, ctx.configPath, policyHost, { magpieConfigDir: ctx.magpieConfigDir, env: ctx.env, model: nextModel, cli: nextCli }) });
     if (!claimed) {
       throw new Error(`Worker '${workerName}' state changed concurrently; retry model switch.`);
     }

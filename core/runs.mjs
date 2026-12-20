@@ -21,7 +21,7 @@ import { getWorker, retireChildWorkers, setSwarmTitle, upsertWorker, upsertRunLi
 import { finalizeQualityGates, hasQualityGates, removeVerificationPacket } from './runs-gates.mjs';
 import { acquirePooledWorker } from './exec-pool.mjs';
 import { evaluateEconomist } from './economist.mjs';
-import { validateExplicitModel } from './magpie.mjs';
+import { validateExplicitModel } from './magpie.mjs'; import { applyCodexDispatchGuard } from './codex-guard.mjs';
 import { recordEconomistDecision, updateEconomistActualUsage } from './economist-telemetry.mjs';
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
@@ -607,7 +607,7 @@ export async function dispatchRun(args, {
   }
   const callerPinned = [args.model, args.gemini_family, args.tier, args.reasoning_effort]
     .some(value => typeof value === 'string' && value.trim());
-  let cwd = managedWorkflowWorktree || requestedCwd, sourceCwd = requestedCwd, worktreePath = managedWorkflowWorktree, record, autoWarmFork = null, economistDecision = null;
+  let cwd = managedWorkflowWorktree || requestedCwd, sourceCwd = requestedCwd, worktreePath = managedWorkflowWorktree, record, autoWarmFork = null, economistDecision = null, codexGuardHandoff = null, effectiveGoal = args.goal;
   try {
     if (args.session_id) {
       const [prior] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions });
@@ -703,28 +703,27 @@ export async function dispatchRun(args, {
           isReadOnly ||= sandbox === 'read-only';
         }
         const ecoCfg = economistDecision?.mode === 'active' ? getEconomistConfig(cfg) : null;
-        const ecoOpts = ecoCfg ? {
-          ttlMs: ecoCfg.warm_ttl_sec * 1000, contextLimit: ecoCfg.hard_context_limit,
-          allowRollbackFork: ['failure_rollback', 'interrupt_rollback'].includes(economistDecision?.checkpoint_type),
-        } : undefined;
+        const ecoOpts = ecoCfg ? { ttlMs: ecoCfg.warm_ttl_sec * 1000, contextLimit: ecoCfg.hard_context_limit, allowRollbackFork: ['failure_rollback', 'interrupt_rollback'].includes(economistDecision?.checkpoint_type) } : undefined;
+        const cg = applyCodexDispatchGuard({ args, candidate, forkOnly, resume, sessionId, prior, target, cfg, magpieConfigDir, env, nativeSessionIdFn: nativeSessionId, runErrorFn: runError, nextSessionIdFn: () => `exec-${randomUUID()}` });
+        if (cg.rejectCandidate) return false;
         if (candidate && !forkOnly && (workspace !== 'inherit' || !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions, ecoOpts))) return false;
         if (candidate && forkOnly && (!canAutoForkSession(prior, candidate, target, sessions, Date.now(), ecoOpts) || !(autoWarmFork = buildAutoWarmFork(prior, candidate)))) return false;
         if (resume && !forkOnly) {
           const [busy] = listActiveRoster({ limit: 1, sessionId, sessionsDir: sessions, includeUnconfirmed: true });
           if (busy) {
             if (candidate) return false;
-            const detail = busy.remote_turn_unconfirmed
+            throw runError(busy.remote_turn_unconfirmed
               ? `Session '${sessionId}' has an unconfirmed remote turn (${busy.run_id}); run gpt_ctl(action='interrupt', run_id='${busy.run_id}') to confirm/clear it, or omit session_id to start a new thread.`
-              : `Session '${sessionId}' already has an active run (${busy.run_id}); wait for it to finish, steer it, or omit session_id to start a new thread.`;
-            throw runError(detail, 409);
+              : `Session '${sessionId}' already has an active run (${busy.run_id}); wait for it to finish, steer it, or omit session_id to start a new thread.`, 409);
           }
         }
-        sessionDecision = resolveRunSessionDecision({
+        ({ codexGuardHandoff, resume, sessionId, effectiveGoal } = cg);
+        sessionDecision = cg.handoffDecision || resolveRunSessionDecision({
           prior: (forkOnly || candidate || args.session_id) ? prior : null, candidate, candidates, target,
           explicitSessionId: Boolean(args.session_id), explicitFresh: Boolean(args.fresh),
           workspace, workSplit, allowUpgrade: !legacyNative, sessionsDir: sessions, forkOnly, autoWarmFork,
         });
-        const resumePrior = forkOnly ? null : prior;
+        const resumePrior = (forkOnly || codexGuardHandoff) ? null : prior;
         if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
         const gate = hostRoot ? checkWorkSplitDispatch(workSplit, 'gpt_run', args, { bypass })
           : checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' }, { worker: Boolean(parent), bypass });
@@ -776,11 +775,11 @@ export async function dispatchRun(args, {
           source: 'magpie_exec', run_id: id, cwd, state: 'queued', created_at: new Date().toISOString(),
           work_split: workSplit, access: isReadOnly ? 'inspect' : 'change',
           workspace: worktreePath ? 'share' : workspace,
-          worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: args.goal,
+          worktree_path: worktreePath, source_cwd: worktreePath || sourceCwd !== cwd ? sourceCwd : null, goal: effectiveGoal,
           title: normalizeTitle(args.title, args.goal, sourceCwd), tier: args.tier, agent,
           host_conversation_id: hostId, policy_conversation_id: policyHost, session_id: sessionId, config_path: config, progress: null,
           ...(hostContext.recorded_at_ms && hostId === hostContext.conversation_id ? { host_cwd_bound: true } : {}),
-          ...(sessionDecision ? { session_decision: sessionDecision } : {}),
+          ...(sessionDecision ? { session_decision: sessionDecision } : {}), ...(codexGuardHandoff ? { codex_guard_handoff: codexGuardHandoff } : {}),
           ...(economistDecision ? { economist_decision: economistDecision } : {}),
           verification: args.verification, execution_timeout_sec: executionTimeout, deadline: deadlineForTimeout(executionTimeout),
           ...(args.verify_cmd ?? resumePrior?.verify_cmd ? { verify_cmd: args.verify_cmd ?? resumePrior?.verify_cmd } : {}),
@@ -860,7 +859,7 @@ export async function dispatchRun(args, {
     probeTimeoutMs, swarmFork: swarmFork || autoWarmFork, swarmWake, dispatchPolicy, policyConversationId: policyHost, allowSandboxUpgrade: !legacyNative, worktreePath, sourceCwd, sandboxCeiling, workerContext,
     gptLead: record.gpt_lead, ...(economistDecision ? { economistDecision } : {}),
     ...(record.swarm_id ? { swarmId: record.swarm_id, swarmAgent: record.swarm_agent } : {}) };
-  const request = { ...args, cwd, access: record.access, session_id: resume ? sessionId : undefined, caller_pinned: callerPinned,
+  const request = { ...args, goal: effectiveGoal, cwd, access: record.access, session_id: resume ? sessionId : undefined, caller_pinned: callerPinned,
     ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
     host_conversation_id: hostId, gemini_family: args.gemini_family || (!policyHost || hostContext.conversation_id === policyHost ? hostContext.gemini_family : undefined) };
   const launchEnv = { ...env, ...(args.cua === true ? collectDisplayEnv(env) : {}) };

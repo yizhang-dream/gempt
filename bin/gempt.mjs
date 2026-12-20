@@ -8,6 +8,7 @@ import { installAgy } from '../core/agy-install.mjs';
 import { handleBoardMcpTool } from '../core/board-mcp.mjs';
 import { agyInstallPaths } from '../core/bundle-paths.mjs';
 import { probeLiveConsole, resolveLiveConsoleInfo, runDoctor } from '../core/cli-doctor.mjs';
+import { formatCodexHealthReport, runCodexHealthCheck } from '../core/codex-health.mjs';
 import {
   createStyle, formatCliError, formatDoctorReport, formatGenericResult, formatMergeQueueResult, formatRootHelp,
   formatRunLogs, formatRunReceipt, formatSwarmTasks, formatTimelineRow, formatUnifiedDiff, formatWorktreeApply,
@@ -52,6 +53,7 @@ const goalOptions = { goal: string, 'goal-file': string, cwd: string, tier: stri
   family: string, session: string, host: string };
 const commands = {
   doctor: { fix: flag, compact: flag, check: flag, 'reset-cooldown': flag },
+  'codex-health': { account: string, force: flag, proxy: string, 'cooldown-hours': string },
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string, cua: flag },
   ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
@@ -92,6 +94,7 @@ const commands = {
 const goalUsage = '[--goal TEXT|- | --goal-file PATH] [--cwd PATH] [--tier TIER] [--family FAMILY] [--session ID] [--host ID]';
 const usages = {
   doctor: '[--fix] [--compact] [--check] [--reset-cooldown]',
+  'codex-health': '[--account EMAIL] [--force] [--proxy URL] [--cooldown-hours N]',
   'install-agy': '[--target PATH] [--source PATH] [--force]',
   run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI] [--cua]`,
   ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
@@ -597,6 +600,18 @@ async function main([command, ...args]) {
       });
       if (mode === 'json') printJson(report);
       else console.log(formatDoctorReport(report, { color }));
+      return report.ok ? 0 : 1;
+    }
+    case 'codex-health': {
+      const report = await runCodexHealthCheck({
+        configPath,
+        accountFilter: values.account || '',
+        force: Boolean(values.force),
+        proxyUrl: values.proxy || '',
+        cooldownHours: values['cooldown-hours'] ? Number(values['cooldown-hours']) : undefined,
+      });
+      if (mode === 'json') printJson(report);
+      else console.log(formatCodexHealthReport(report));
       return report.ok ? 0 : 1;
     }
     case 'ui': {

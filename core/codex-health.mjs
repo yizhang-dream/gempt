@@ -1,0 +1,433 @@
+import { existsSync, readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { dirname, join } from 'node:path';
+import tls from 'node:tls';
+import { readJsonSafe, resolveConfigPath, resolveMagpieConfigDir } from './config.mjs';
+import { getCodexGuardConfig, readMagpieCodexPoolState } from './codex-guard.mjs';
+import { atomicJson } from './state.mjs';
+
+const CODEX_RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
+const DEFAULT_PROBE_MODEL = 'gpt-6.3-astra';
+const DEFAULT_COOLDOWN_HOURS = 24;
+const AUDIO_UNSUPPORTED_RE = /audio input is not supported by this model/i;
+
+export function buildProbeToneWavBase64({ durationSec = 0.3, sampleRate = 16000, freqHz = 440 } = {}) {
+  const numSamples = Math.max(160, Math.round(durationSec * sampleRate));
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i += 1) {
+    const sample = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 12000);
+    buf.writeInt16LE(sample, 44 + i * 2);
+  }
+  return buf.toString('base64');
+}
+
+function decodeJwtPayload(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return {};
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    return JSON.parse(Buffer.from(b64 + pad, 'base64').toString('utf8'));
+  } catch {
+    return {};
+  }
+}
+
+export function resolveHealthStatePath(configPath, env = process.env) {
+  const resolvedCfg = resolveConfigPath(configPath || env?.GEMPT_CONFIG);
+  return join(dirname(resolvedCfg), 'codex-health-state.json');
+}
+
+export function checkCooldownGate(cachedEntry, { cooldownHours = DEFAULT_COOLDOWN_HOURS, force = false, nowMs = Date.now() } = {}) {
+  if (force || !cachedEntry?.last_checked_at) {
+    return { allowed: true, remainingMs: 0, nextAllowedAt: null };
+  }
+  const lastMs = Date.parse(String(cachedEntry.last_checked_at));
+  const windowMs = Math.max(1, Number(cooldownHours) || DEFAULT_COOLDOWN_HOURS) * 3600_000;
+  if (!Number.isFinite(lastMs)) return { allowed: true, remainingMs: 0, nextAllowedAt: null };
+  const elapsedMs = nowMs - lastMs;
+  if (elapsedMs >= windowMs || elapsedMs < 0) {
+    return { allowed: true, remainingMs: 0, nextAllowedAt: null };
+  }
+  return {
+    allowed: false,
+    remainingMs: windowMs - elapsedMs,
+    nextAllowedAt: new Date(lastMs + windowMs).toISOString(),
+  };
+}
+
+function resolveSavedProxyAddress(choice, savedProxies) {
+  const raw = String(choice || '').trim();
+  if (!raw || raw === 'direct' || raw === 'off' || raw === 'none') return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const hit = savedProxies.get(raw);
+  return hit && /^https?:\/\//i.test(hit) ? hit : '';
+}
+
+function readMagpieAccountProxies(magpieConfigDir) {
+  const map = new Map();
+  if (!magpieConfigDir) return map;
+  const savedProxies = new Map();
+  const settingsDoc = readJsonSafe(join(magpieConfigDir, 'settings.json')) || {};
+  if (Array.isArray(settingsDoc.proxies)) {
+    for (const p of settingsDoc.proxies) {
+      if (p?.id && p?.url) savedProxies.set(String(p.id), String(p.url));
+      if (p?.id && p?.address) savedProxies.set(String(p.id), String(p.address));
+    }
+  }
+  const proxiesDoc = readJsonSafe(join(magpieConfigDir, 'proxies.json'));
+  if (Array.isArray(proxiesDoc)) {
+    for (const p of proxiesDoc) {
+      if (p?.id && (p?.url || p?.address)) savedProxies.set(String(p.id), String(p.url || p.address));
+    }
+  } else if (proxiesDoc && typeof proxiesDoc === 'object') {
+    for (const [k, v] of Object.entries(proxiesDoc)) {
+      if (typeof v === 'string' && v.trim()) savedProxies.set(k, v.trim());
+      else if (v && typeof v === 'object' && (v.url || v.address)) savedProxies.set(k, String(v.url || v.address));
+    }
+  }
+
+  const providersDoc = readJsonSafe(join(magpieConfigDir, 'providers.json'));
+  const codexProvider = Array.isArray(providersDoc?.providers)
+    ? providersDoc.providers.find((p) => p?.id === 'codex') || null
+    : null;
+  const providerDefault = resolveSavedProxyAddress(codexProvider?.proxy || settingsDoc.proxy, savedProxies);
+  const perAcct = codexProvider?.accountProxies || codexProvider?.accountProxy || {};
+  if (perAcct && typeof perAcct === 'object') {
+    for (const [email, choice] of Object.entries(perAcct)) {
+      const addr = resolveSavedProxyAddress(choice, savedProxies);
+      if (addr) map.set(email, addr);
+    }
+  }
+  if (providerDefault) map.set('__default__', providerDefault);
+  return map;
+}
+
+function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 45_000 }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const target = new URL(targetUrl);
+    const payload = Buffer.from(JSON.stringify(body), 'utf8');
+    const reqHeaders = {
+      ...headers,
+      'Content-Type': 'application/json',
+      'Content-Length': String(payload.length),
+    };
+
+    const sendOverTls = (socket) => {
+      const req = https.request({
+        hostname: target.hostname,
+        port: target.port || 443,
+        path: target.pathname + target.search,
+        method: 'POST',
+        headers: reqHeaders,
+        timeout: timeoutMs,
+        ...(socket ? { createConnection: () => socket } : {}),
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          resolvePromise({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      });
+      req.on('timeout', () => req.destroy(new Error('probe_timeout')));
+      req.on('error', rejectPromise);
+      req.write(payload);
+      req.end();
+    };
+
+    if (!proxyUrl) {
+      sendOverTls(null);
+      return;
+    }
+    const proxy = new URL(proxyUrl);
+    const connectReq = http.request({
+      host: proxy.hostname,
+      port: Number(proxy.port) || 80,
+      method: 'CONNECT',
+      path: `${target.hostname}:${target.port || 443}`,
+      timeout: timeoutMs,
+    });
+    connectReq.on('connect', (res, sock) => {
+      if (res.statusCode !== 200) {
+        sock.destroy();
+        rejectPromise(new Error(`proxy_connect_${res.statusCode}`));
+        return;
+      }
+      const tlsSock = tls.connect({ socket: sock, servername: target.hostname });
+      tlsSock.on('error', rejectPromise);
+      sendOverTls(tlsSock);
+    });
+    connectReq.on('timeout', () => connectReq.destroy(new Error('proxy_timeout')));
+    connectReq.on('error', rejectPromise);
+    connectReq.end();
+  });
+}
+
+function parseSseText(text) {
+  const out = [];
+  const models = new Set();
+  for (const line of String(text || '').split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    try {
+      const d = JSON.parse(line.slice(5).trim());
+      if (d?.response?.model) models.add(d.response.model);
+      if (d?.type === 'response.output_text.delta' && d?.delta) out.push(d.delta);
+    } catch { /* ignore */ }
+  }
+  return { models: [...models], reply: out.join('').slice(0, 120) };
+}
+
+function extractErrorMessage(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return String(parsed?.error?.message || parsed?.detail || parsed?.message || text).slice(0, 200);
+  } catch {
+    return String(text || '').slice(0, 200);
+  }
+}
+
+export async function runCodexHealthCheck({
+  configPath,
+  magpieConfigDir,
+  env = process.env,
+  accountFilter = '',
+  force = false,
+  cooldownHours,
+  proxyUrl = '',
+  model = DEFAULT_PROBE_MODEL,
+  nowMs = Date.now(),
+  probeTransportImpl = postJsonViaProxy,
+} = /** @type {Record<string, any>} */ ({})) {
+  const resolvedCfgPath = resolveConfigPath(configPath || env?.GEMPT_CONFIG);
+  const cfg = readJsonSafe(resolvedCfgPath) || {};
+  const guardCfg = getCodexGuardConfig(cfg, env);
+  const effectiveCooldownHours = Number.isFinite(Number(cooldownHours)) && Number(cooldownHours) > 0
+    ? Number(cooldownHours)
+    : guardCfg.healthCooldownHours;
+  const resolvedMagpieDir = resolveMagpieConfigDir(magpieConfigDir || env?.MAGPIE_CONFIG_DIR);
+  const pool = readMagpieCodexPoolState({ magpieConfigDir: resolvedMagpieDir, env, cfg, nowMs });
+  const statePath = resolveHealthStatePath(resolvedCfgPath, env);
+  const prevState = readJsonSafe(statePath) || { version: 1, accounts: {} };
+  const stateAccounts = prevState.accounts && typeof prevState.accounts === 'object' ? { ...prevState.accounts } : {};
+
+  if (!pool.available) {
+    return {
+      ok: false,
+      error: `No local Magpie Codex accounts found (${pool.reason}).`,
+      cooldown_hours: effectiveCooldownHours,
+      state_path: statePath,
+      results: [],
+    };
+  }
+
+  let loginsDoc = [];
+  try {
+    const raw = JSON.parse(readFileSync(join(resolvedMagpieDir, 'logins.json'), 'utf8'));
+    if (Array.isArray(raw)) loginsDoc = raw;
+  } catch { /* handled below */ }
+
+  const loginByEmail = new Map();
+  for (const entry of loginsDoc) {
+    if (entry?.agent === 'codex' && typeof entry?.user === 'string' && entry.user.trim()) {
+      loginByEmail.set(entry.user.trim(), entry);
+    }
+  }
+  const accountProxies = readMagpieAccountProxies(resolvedMagpieDir);
+  const fallbackProxy = String(proxyUrl || env?.HTTPS_PROXY || env?.https_proxy || accountProxies.get('__default__') || 'http://127.0.0.1:7899').trim();
+  const wavB64 = buildProbeToneWavBase64();
+  const filterLower = String(accountFilter || '').trim().toLowerCase();
+
+  const targets = pool.accounts.filter((acct) => !filterLower || acct.email.toLowerCase().includes(filterLower));
+  const results = [];
+
+  for (const acct of targets) {
+    const cached = stateAccounts[acct.email] || null;
+    const gate = checkCooldownGate(cached, { cooldownHours: effectiveCooldownHours, force, nowMs });
+    if (!gate.allowed) {
+      results.push({
+        email: acct.email,
+        active_in_magpie: acct.active,
+        used_5h: acct.used5h,
+        used_7d: acct.used7d,
+        skipped: true,
+        skip_reason: 'cooldown_active',
+        next_allowed_at: gate.nextAllowedAt,
+        verdict: cached?.verdict || 'unknown',
+        http_status: cached?.http_status ?? null,
+        last_checked_at: cached?.last_checked_at || null,
+        error: cached?.error || null,
+      });
+      continue;
+    }
+
+    const loginEntry = loginByEmail.get(acct.email);
+    const accessToken = loginEntry?.auth?.tokens?.access_token;
+    const jwt = decodeJwtPayload(accessToken);
+    const chatgptAccountId = jwt?.['https://api.openai.com/auth']?.chatgpt_account_id;
+    const effectiveProxy = String(
+      proxyUrl
+      || (loginEntry?.proxy && /^https?:\/\//i.test(loginEntry.proxy) ? loginEntry.proxy : '')
+      || accountProxies.get(acct.email)
+      || fallbackProxy,
+    ).trim();
+
+    if (!accessToken || !chatgptAccountId) {
+      results.push({
+        email: acct.email,
+        active_in_magpie: acct.active,
+        skipped: false,
+        verdict: 'missing_auth',
+        http_status: null,
+        proxy: effectiveProxy || 'direct',
+        error: 'Missing OAuth token metadata in local logins.json.',
+      });
+      continue;
+    }
+
+    const payload = {
+      model,
+      store: false,
+      stream: true,
+      instructions: 'Briefly describe what you hear in this audio clip in 10 words.',
+      input: [{
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Describe this audio clip.' },
+          { type: 'input_audio', audio_url: `data:audio/wav;base64,${wavB64}` },
+        ],
+      }],
+    };
+
+    try {
+      const res = await probeTransportImpl(CODEX_RESPONSES_URL, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'ChatGPT-Account-Id': chatgptAccountId,
+        },
+        body: payload,
+        proxyUrl: effectiveProxy,
+      });
+      const used5h = res.headers?.['x-codex-primary-used-percent'] != null
+        ? Number(res.headers['x-codex-primary-used-percent'])
+        : acct.used5h;
+      const used7d = res.headers?.['x-codex-secondary-used-percent'] != null
+        ? Number(res.headers['x-codex-secondary-used-percent'])
+        : acct.used7d;
+      let verdict = 'error';
+      let error = null;
+      let reply = '';
+      if (res.status === 200) {
+        const sse = parseSseText(res.text);
+        verdict = 'healthy_astra';
+        reply = sse.reply;
+      } else if (res.status === 429) {
+        verdict = 'rate_limited';
+        error = extractErrorMessage(res.text);
+      } else {
+        error = extractErrorMessage(res.text);
+        verdict = AUDIO_UNSUPPORTED_RE.test(error) ? 'degraded_luna' : 'http_error';
+      }
+      const checkedAt = new Date(nowMs).toISOString();
+      const entry = {
+        email: acct.email,
+        active_in_magpie: acct.active,
+        used_5h: Number.isFinite(used5h) ? used5h : null,
+        used_7d: Number.isFinite(used7d) ? used7d : null,
+        skipped: false,
+        verdict,
+        http_status: res.status,
+        proxy: effectiveProxy || 'direct',
+        cf_ray: res.headers?.['cf-ray'] || null,
+        reply: reply || null,
+        error,
+        last_checked_at: checkedAt,
+      };
+      stateAccounts[acct.email] = {
+        last_checked_at: checkedAt,
+        verdict,
+        http_status: res.status,
+        used_5h: entry.used_5h,
+        used_7d: entry.used_7d,
+        error,
+      };
+      results.push(entry);
+    } catch (err) {
+      results.push({
+        email: acct.email,
+        active_in_magpie: acct.active,
+        used_5h: acct.used5h,
+        used_7d: acct.used7d,
+        skipped: false,
+        verdict: 'network_error',
+        http_status: null,
+        proxy: effectiveProxy || 'direct',
+        error: String(err?.message || err),
+      });
+    }
+  }
+
+  atomicJson(statePath, { version: 1, updated_at: new Date(nowMs).toISOString(), accounts: stateAccounts });
+
+  const healthyEmails = results.filter((r) => r.verdict === 'healthy_astra').map((r) => r.email);
+  const degradedEmails = results.filter((r) => r.verdict === 'degraded_luna').map((r) => r.email);
+  const recommendedPoolCmd = healthyEmails.length
+    ? `magpie provider pool codex --accounts ${healthyEmails.join(',')} --for 48h --cap 80 --stop on --careful on`
+    : null;
+
+  return {
+    ok: true,
+    checked_at: new Date(nowMs).toISOString(),
+    model,
+    cooldown_hours: effectiveCooldownHours,
+    forced: Boolean(force),
+    state_path: statePath,
+    summary: {
+      total: results.length,
+      probed: results.filter((r) => !r.skipped).length,
+      skipped_cooldown: results.filter((r) => r.skipped).length,
+      healthy_astra: healthyEmails.length,
+      degraded_luna: degradedEmails.length,
+    },
+    recommended_pool_command: recommendedPoolCmd,
+    results,
+  };
+}
+
+export function formatCodexHealthReport(report) {
+  if (!report.ok) return `Codex health check failed: ${report.error}`;
+  const lines = [
+    `Codex Health Check (model=${report.model}, cooldown=${report.cooldown_hours}h${report.forced ? ', --force' : ''})`,
+    `Summary: total=${report.summary.total}, probed=${report.summary.probed}, cooldown_skipped=${report.summary.skipped_cooldown}, healthy=${report.summary.healthy_astra}, degraded=${report.summary.degraded_luna}`,
+    '',
+  ];
+  for (const r of report.results) {
+    const tag = r.skipped
+      ? `CACHED(${r.verdict}, next=${r.next_allowed_at})`
+      : `${r.verdict} (HTTP ${r.http_status ?? 'err'})`;
+    const quota = `5h=${r.used_5h ?? '?'}% 7d=${r.used_7d ?? '?'}%`;
+    lines.push(`- ${r.email} | pool=${r.active_in_magpie ? 'on' : 'off'} | ${quota} | ${tag}${r.error ? ` | ${r.error}` : ''}`);
+  }
+  if (report.recommended_pool_command) {
+    lines.push('', `Suggested Magpie pool command:\n  ${report.recommended_pool_command}`);
+  }
+  return lines.join('\n');
+}
