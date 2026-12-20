@@ -13,6 +13,7 @@ const [
   { normalizeWorkspaceCwd },
   { readRunReceiptSnapshot, turnFreshControl },
   { freshHint },
+  { formatQuotaFallbackBanner, formatQuotaResumedBanner, resolveQuotaWorkSplit },
 ] = await Promise.all([
   import(`${runtime}core/assets.mjs`),
   import(`${runtime}core/hook-diagnostics.mjs`),
@@ -22,6 +23,7 @@ const [
   import(`${runtime}core/workspace-cwd.mjs`),
   import(`${runtime}core/host-fresh.mjs`),
   import(`${runtime}core/fresh-policy.mjs`),
+  import(`${runtime}core/codex-guard.mjs`),
 ]);
 const configPath = resolveConfigPath();
 const gemptTools = new Set(['gpt_run', 'gpt_swarm', 'gpt_ask', 'gpt_ctl', 'gpt_board']);
@@ -893,7 +895,10 @@ export async function handle(payload) {
     await updateHostContext(payloadHost, workspacePaths, { geminiFamily: family, configPath });
   }
   const cfg = resolveEffectiveConfig(readJsonSafe(configPath), conversationId);
-  const ordinary = getWorkSplit(cfg);
+  const quotaSwitch = resolveQuotaWorkSplit(cfg, {
+    configPath, env: process.env, model: dispatchArgs?.model, cli: dispatchArgs?.cli,
+  });
+  const ordinary = quotaSwitch.effective;
   const profile = WORKLOAD.profiles[ordinary];
   const leadMode = profile.orchestrator === 'gpt_lead';
   const quotas = profile.workspace_budget;
@@ -983,7 +988,9 @@ export async function handle(payload) {
     }
     for (const [dispatch, params] of dispatches) {
       const policy = checkWorkSplitDispatch(ordinary, dispatch, params, { bypass });
-      if (!policy.allowed) return { decision: 'deny', reason: policy.reason };
+      if (!policy.allowed) {
+        return { decision: 'deny', reason: quotaSwitch.autoSuspended ? formatQuotaFallbackBanner(quotaSwitch) : policy.reason };
+      }
     }
     const inspectRuns = dispatches.filter(([dispatch, params]) => dispatch === 'gpt_run' && params.access === 'inspect').length;
     if (inspectRuns && quotas.inspect_runs !== null) {
@@ -1135,12 +1142,13 @@ export async function handle(payload) {
     const effortMode = getAutoEffort(cfg?.routing_policy) ? 'auto' : getMcpEffort(cfg?.routing_policy);
     const { modelMeta, hint } = sessionModelHint(cfg, family, leadMode);
     const effortMeta = ` [effort=${effortMode}${modelMeta}]`;
-    if (ordinary === 'gemini') return { injectSteps: [step(offBanner)] };
+    if (ordinary === 'gemini') return { injectSteps: [step(quotaSwitch.autoSuspended ? formatQuotaFallbackBanner(quotaSwitch) : offBanner)] };
+    const resumedPrefix = quotaSwitch.autoResumed ? `${formatQuotaResumedBanner(quotaSwitch)}\n` : '';
     if (ordinary === 'assist') {
-      return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''})${effortMeta}.\n`
+      return { injectSteps: [step(`${resumedPrefix}GemPT v${GEMPT_VERSION} active: assist (Gemini leads${family ? `, family=${family}` : ''})${effortMeta}.\n`
         + assistBanner + bindingHint + hint)] };
     }
-    return { injectSteps: [step(`GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''})${effortMeta}.\n`
+    return { injectSteps: [step(`${resumedPrefix}GemPT v${GEMPT_VERSION} active: ${ordinary} (concurrency=${concurrency}${family ? `, family=${family}` : ''})${effortMeta}.\n`
       + guidance + bindingHint + hint)] };
   }
   const tokens = Math.floor(contextTokens(payload.transcriptPath) / 1000);
@@ -1160,8 +1168,11 @@ export async function handle(payload) {
       } } });
     }
     if (hookEventName === 'PreInvocation' && rememberRouting(state)) {
-      result.push(step(ordinary === 'gemini' ? offBanner : ordinary === 'assist' ? `[GemPT Assist] ${assistBanner}`
-        : `[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`));
+      const modeMsg = ordinary === 'gemini'
+        ? (quotaSwitch.autoSuspended ? formatQuotaFallbackBanner(quotaSwitch) : offBanner)
+        : ordinary === 'assist' ? `[GemPT Assist] ${assistBanner}`
+        : `[GemPT ${modeTag}] concurrency=${concurrency}. ${guidance}`;
+      result.push(step(quotaSwitch.autoResumed ? `${formatQuotaResumedBanner(quotaSwitch)}\n${modeMsg}` : modeMsg));
     }
     const invocation = payload.invocationNum ?? payload.invocation_num ?? 0;
     const entry = invocation === 0 || (invocation === 1 && priorTurn !== state.turn_key);

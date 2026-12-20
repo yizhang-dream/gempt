@@ -8,7 +8,10 @@ import {
   computeCodexWorkerCeiling,
   evaluateCodexSessionResume,
   readMagpieCodexPoolState,
+  resolveQuotaWorkSplit,
 } from '../core/codex-guard.mjs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { checkCooldownGate, runCodexHealthCheck } from '../core/codex-health.mjs';
 
 function makeMagpieFixture(t, { logins, providers, quotas = {}, affinity = {} }) {
@@ -147,4 +150,106 @@ test('runCodexHealthCheck enforces 24h cooldown and never writes tokens to state
   // State file contains zero tokens
   const rawState = readFileSync(first.state_path, 'utf8');
   assert.equal(rawState.includes(secretToken), false);
+});
+
+test('resolveQuotaWorkSplit auto-switches to gemini when capped, holds hysteresis, and auto-resumes on recovery or resetsAt', (t) => {
+  const t0 = Date.parse('2026-12-21T00:00:00Z');
+  const resetIso = '2026-12-21T02:00:00Z';
+  const { magpieDir, cfgPath } = makeMagpieFixture(t, {
+    logins: [
+      { id: 'a1', agent: 'codex', user: 'acct1@example.com', plan: 'plus', on: true },
+      { id: 'a2', agent: 'codex', user: 'acct2@example.com', plan: 'plus', offUntil: '2026-12-23T00:00:00Z' },
+    ],
+    providers: { providers: [{ id: 'codex', accountCaps: { 'acct1@example.com': 80 } }] },
+    quotas: {
+      'codex/acct1@example.com': { quota: { windows: [{ name: '5 hours', used: 79, resetsAt: resetIso }, { name: '7 days', used: 20 }] } },
+    },
+  });
+  const cfg = {
+    magpie: { base_url: 'http://127.0.0.1:3425' },
+    routing_policy: {
+      work_split: 'balanced',
+      pairings: { neon: 'codex/gpt-6.3-astra' },
+      codex_guard: { enabled: true, auto_switch_work_split: true, soft_cap_5h: 78, resume_cap_5h: 70 },
+    },
+  };
+
+  // 1. All active accounts at >= 78%: auto-switches to 'gemini'
+  const s1 = resolveQuotaWorkSplit(cfg, { configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: t0 });
+  assert.equal(s1.effective, 'gemini');
+  assert.equal(s1.autoSuspended, true);
+  assert.equal(s1.configured, 'balanced');
+  assert.equal(s1.nextResetAt, resetIso);
+
+  // Explicit non-Codex model is NOT suspended
+  const nonCodex = resolveQuotaWorkSplit(cfg, { configPath: cfgPath, magpieConfigDir: magpieDir, model: 'westlake-a/deepseek-flash', nowMs: t0 });
+  assert.equal(nonCodex.effective, 'balanced');
+  assert.equal(nonCodex.autoSuspended, false);
+
+  // 2. Drops to 74% (between 70% resume and 78% cap): hysteresis keeps it in 'gemini' to prevent flapping
+  writeFileSync(join(magpieDir, 'quotas.json'), JSON.stringify({
+    'codex/acct1@example.com': { quota: { windows: [{ name: '5 hours', used: 74, resetsAt: resetIso }, { name: '7 days', used: 20 }] } },
+  }));
+  const s2 = resolveQuotaWorkSplit(cfg, { configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: t0 + 60_000 });
+  assert.equal(s2.effective, 'gemini');
+  assert.equal(s2.autoSuspended, true);
+  assert.equal(s2.reason, 'waiting_resume_hysteresis');
+
+  // 3. Even if quotas.json is stale (still 79%), once resetsAt + 60s passes, auto-resumes back to 'balanced'!
+  writeFileSync(join(magpieDir, 'quotas.json'), JSON.stringify({
+    'codex/acct1@example.com': { quota: { windows: [{ name: '5 hours', used: 79, resetsAt: resetIso }, { name: '7 days', used: 20 }] } },
+  }));
+  const s3 = resolveQuotaWorkSplit(cfg, { configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: Date.parse(resetIso) + 90_000 });
+  assert.equal(s3.effective, 'balanced');
+  assert.equal(s3.autoSuspended, false);
+  assert.equal(s3.autoResumed, true);
+
+  // 4. Manual work_split='gemini' NEVER auto-resumes even when quota is 0%
+  const manualOffCfg = { ...cfg, routing_policy: { ...cfg.routing_policy, work_split: 'gemini' } };
+  const s4 = resolveQuotaWorkSplit(manualOffCfg, { configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: Date.parse(resetIso) + 120_000 });
+  assert.equal(s4.effective, 'gemini');
+  assert.equal(s4.autoSuspended, false);
+  assert.equal(s4.reason, 'manual_off');
+});
+
+test('work_split_hook lifts Gemini gates on Codex quota exhaustion and auto-resumes balanced when quota returns', (t) => {
+  const hookScript = fileURLToPath(new URL('../plugin/work_split_hook.mjs', import.meta.url));
+  const { dir, magpieDir, cfgPath } = makeMagpieFixture(t, {
+    logins: [{ id: 'a1', agent: 'codex', user: 'acct1@example.com', plan: 'plus', on: true }],
+    providers: { providers: [{ id: 'codex', accountCaps: { 'acct1@example.com': 80 } }] },
+    quotas: {
+      'codex/acct1@example.com': { quota: { windows: [{ name: '5 hours', used: 80, resetsAt: '2099-01-01T00:00:00Z' }, { name: '7 days', used: 10 }] } },
+    },
+  });
+  writeFileSync(cfgPath, JSON.stringify({
+    magpie: { base_url: 'http://127.0.0.1:3425' },
+    routing_policy: {
+      work_split: 'balanced',
+      concurrency: 'auto',
+      pairings: { neon: 'codex/gpt-6.3-astra' },
+      codex_guard: { enabled: true, auto_switch_work_split: true, soft_cap_5h: 78, resume_cap_5h: 70 },
+    },
+  }));
+  const env = { ...process.env, GEMPT_CONFIG: cfgPath, MAGPIE_CONFIG_DIR: magpieDir, GEMPT_SESSIONS_DIR: join(dir, 'sessions') };
+  const runHook = (payload) => {
+    const res = spawnSync(process.execPath, [hookScript], { input: JSON.stringify(payload), env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  // Exhausted -> PreInvocation announces Auto-Fallback and PreToolUse allows direct source edits
+  const inv1 = runHook({ hookEventName: 'PreInvocation', conversationId: 'conv-auto-1', lastUserInput: 'edit app.js', workspacePaths: [dir] });
+  assert.match(JSON.stringify(inv1), /Auto-Fallback → Gemini/);
+  const tool1 = runHook({ hookEventName: 'PreToolUse', conversationId: 'conv-auto-1', workspacePaths: [dir], toolCall: { name: 'edit_file', args: { Path: join(dir, 'app.js'), Target: 'a', Replacement: 'b' } } });
+  assert.equal(tool1.decision, 'allow');
+
+  // Quota recovers to 0% -> PreInvocation announces Auto-Resumed and PreToolUse enforces balanced write gate again
+  writeFileSync(join(magpieDir, 'quotas.json'), JSON.stringify({
+    'codex/acct1@example.com': { quota: { windows: [{ name: '5 hours', used: 0, resetsAt: '2099-01-01T00:00:00Z' }, { name: '7 days', used: 10 }] } },
+  }));
+  const inv2 = runHook({ hookEventName: 'PreInvocation', conversationId: 'conv-auto-1', lastUserInput: 'edit app.js again', workspacePaths: [dir] });
+  assert.match(JSON.stringify(inv2), /Auto-Resumed → balanced/);
+  const tool2 = runHook({ hookEventName: 'PreToolUse', conversationId: 'conv-auto-1', workspacePaths: [dir], toolCall: { name: 'edit_file', args: { Path: join(dir, 'app.js'), Target: 'a', Replacement: 'b' } } });
+  assert.equal(tool2.decision, 'deny');
+  assert.match(tool2.reason, /Balanced Write Gate/);
 });

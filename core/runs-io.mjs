@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { resolveConfigPath, resolveSessionsDir, readJsonSafe } from '../magpie_plugin/lib/backend.mjs';
 import { checkWorkSplitDispatch, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
+import { formatQuotaFallbackBanner, resolveQuotaWorkSplit } from './codex-guard.mjs';
 import { readDispatchContext } from './host-context.mjs';
 import { resolveNodeExecutable } from './node-executable.mjs';
 import { visitJournal, saveRun as saveRunJson, turnEvidence } from './run-journal.mjs';
@@ -602,13 +603,16 @@ export function resolveDispatchHost(configPath, args, prior) {
   return { context, hostId, policyHost, sourceCwd };
 }
 
-export function checkRunPolicy(args, { configPath, sessionsDir }) {
+export function checkRunPolicy(args, { configPath, sessionsDir, magpieConfigDir, env }) {
   const prior = args.session_id ? readJsonSafe(join(sessionsDir, `${validateSessionId(args.session_id)}.json`)) : null;
   const { policyHost } = resolveDispatchHost(configPath, args, prior);
-  const mode = getWorkSplit(resolveEffectiveConfig(readJsonSafe(configPath), policyHost));
-  return checkWorkSplitDispatch(mode, 'gpt_run', args, {
+  const cfg = resolveEffectiveConfig(readJsonSafe(configPath), policyHost);
+  const qs = resolveQuotaWorkSplit(cfg, { configPath, magpieConfigDir, env, model: args?.model, cli: args?.cli });
+  const mode = qs.effective;
+  const check = checkWorkSplitDispatch(mode, 'gpt_run', args, {
     bypass: workSplitBypass(configPath, policyHost, mode),
   });
+  return !check.allowed && qs.autoSuspended ? { allowed: false, reason: formatQuotaFallbackBanner(qs) } : check;
 }
 
 export function estimateSessionContextTokens(session, run, sessionsDir) {

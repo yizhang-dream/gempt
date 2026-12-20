@@ -9,6 +9,7 @@ import { outputTokensPerSec } from './token-usage.mjs';
 import { validateConsultSelection } from './consensus.mjs';
 import { validateExplicitModel } from './magpie.mjs';
 import { checkWorkSplitDispatch, configuredConsultTimeoutSec, GEMPT_VERSION, getWorkSplit, resolveEffectiveConfig, sessionPolicyHost, workSplitBypass } from './config.mjs';
+import { formatQuotaFallbackBanner, resolveQuotaWorkSplit } from './codex-guard.mjs';
 import { readDispatchContext, readHostContext } from './host-context.mjs';
 import { resolveDispatchHost } from './runs-io.mjs';
 import { LAUNCHER_META, LAUNCHER_PATH, LAUNCHER_TYPE, LAUNCHER_URI, SIDECAR_URI } from './mcp-app.mjs';
@@ -191,11 +192,14 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
       if (!isReadOnlyTasks) {
         const persisted = await getSwarmOverview(swarmId, { sessionsDir: options.sessionsDir, messageLimit: 0 });
         const policyHost = persisted?.swarm?.host_conversation_id || hostId;
-        const mode = getWorkSplit(resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost));
+        const qs = resolveQuotaWorkSplit(resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost), {
+          configPath: options.configPath, magpieConfigDir: options.magpieConfigDir, env: options.env, model: args.model, cli: args.cli,
+        });
+        const mode = qs.effective;
         const policyCheck = checkWorkSplitDispatch(mode, name, args, {
           bypass: workSplitBypass(options.configPath, policyHost, mode),
         });
-        if (!policyCheck.allowed) throw new Error(policyCheck.reason);
+        if (!policyCheck.allowed) throw new Error(qs.autoSuspended ? formatQuotaFallbackBanner(qs) : policyCheck.reason);
       }
       const dbPath = resolveSwarmDbPath(options.sessionsDir);
       let data;
@@ -309,9 +313,12 @@ export async function handleTool(name, args, env = process.env, overrides = /** 
     const { context, hostId, policyHost } = resolveDispatchHost(options.configPath, { ...args, cwd }, prior);
     const cfg = resolveEffectiveConfig(readJsonSafe(options.configPath), policyHost);
     validateExplicitModel(args.model, cfg);
-    const mode = getWorkSplit(cfg);
+    const qs = resolveQuotaWorkSplit(cfg, {
+      configPath: options.configPath, magpieConfigDir: options.magpieConfigDir, env: options.env, model: args.model,
+    });
+    const mode = qs.effective;
     const policyCheck = checkWorkSplitDispatch(mode, name, args, { bypass: workSplitBypass(options.configPath, policyHost, mode) });
-    if (!policyCheck.allowed) throw new Error(policyCheck.reason);
+    if (!policyCheck.allowed) throw new Error(qs.autoSuspended ? formatQuotaFallbackBanner(qs) : policyCheck.reason);
     const family = args.gemini_family || (!policyHost || policyHost === context.conversation_id ? context.gemini_family : undefined);
     const { createExecutionTools } = await import('../magpie_plugin/lib/tools.mjs');
     const consult = createExecutionTools({ ...options,

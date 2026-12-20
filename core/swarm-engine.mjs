@@ -17,7 +17,7 @@ import { sweepSwarmMonitors } from './swarm-monitor.mjs';
 import { SIDECAR_URI } from './mcp-app.mjs';
 import { readJsonSafe, readMagpieStatus, resolveConfigPath, resolveSessionsDir } from '../magpie_plugin/lib/backend.mjs';
 import { CLI_CHOICES, DEFAULT_UTILITY, TIER_ORDER, VALID_EFFORTS, buildTierView, getConcurrencyPolicy, getExecutionConfig, resolveEffectiveConfig, getWorkSplit, hookStatePath, checkWorkSplitDispatch, workSplitBypass } from './config.mjs';
-import { computeCodexWorkerCeiling } from './codex-guard.mjs';
+import { computeCodexWorkerCeiling, formatQuotaFallbackBanner, resolveQuotaWorkSplit } from './codex-guard.mjs';
 import { readDispatchContext, readHostContext } from './host-context.mjs';
 import {
   ACTIVE_STATES, buildBoardWaitCommand, dispatchRun, interruptRun, readRun, replyToolCall, steerRun, validateExecTimeoutSec,
@@ -708,7 +708,7 @@ export async function routeBoardDeliveries(swarmId, options = /** @type {Record<
   if (!overview) return [];
   const { swarm, roster } = overview;
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), swarm.host_conversation_id);
-  const mode = getWorkSplit(cfg);
+  const mode = resolveQuotaWorkSplit(cfg, { configPath: ctx.configPath, magpieConfigDir: ctx.magpieConfigDir, env: ctx.env }).effective;
   const deliveries = [];
   const onlySeqs = Array.isArray(options.onlySeqs) && options.onlySeqs.length ? new Set(options.onlySeqs) : null;
 
@@ -1114,11 +1114,12 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
   if (persisted?.swarm?.host_conversation_id) ctx.hostConversationId = policyHost;
   const cfg = resolveEffectiveConfig(readJsonSafe(ctx.configPath), policyHost);
   const actor = options.actor || 'coordinator';
-  const mode = getWorkSplit(cfg);
+  const qs = resolveQuotaWorkSplit(cfg, { configPath: ctx.configPath, magpieConfigDir: ctx.magpieConfigDir, env: ctx.env, model: args.model, cli: args.cli });
+  const mode = qs.effective;
   const gate = checkWorkSplitDispatch(mode, 'gpt_swarm', args, {
     worker: Boolean(options.workerTurn && actor !== 'coordinator'), bypass: workSplitBypass(ctx.configPath, policyHost, mode),
   });
-  if (!gate.allowed) throw new Error(gate.reason);
+  if (!gate.allowed) throw new Error(qs.autoSuspended ? formatQuotaFallbackBanner(qs) : gate.reason);
   const storage = { sessionsDir: ctx.sessionsDir, workerTurn: options.workerTurn, ...(actor === 'coordinator' ? { cwd: ctx.cwd, hostConversationId: ctx.hostConversationId } : {}) };
   let parent;
   if (actor !== 'coordinator') {

@@ -1,13 +1,17 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { DEFAULT_MAGPIE_URL, getExecutionConfig, readJsonSafe, resolveMagpieConfigDir } from './config.mjs';
+import { dirname, join } from 'node:path';
+import { DEFAULT_MAGPIE_URL, getExecutionConfig, getWorkSplit, readJsonSafe, resolveConfigPath, resolveMagpieConfigDir } from './config.mjs';
 import { matchesMagpieConfigDir } from './magpie.mjs';
+import { atomicJson } from './state.mjs';
 
 export const DEFAULT_CODEX_GUARD = Object.freeze({
   enabled: true,
+  auto_switch_work_split: true,
   max_concurrency_per_account: 2,
   soft_cap_5h: 78,
   soft_cap_7d: 85,
+  resume_cap_5h: 70,
+  resume_cap_7d: 78,
   cap_buffer_pct: 2,
   block_when_all_capped: true,
   health_cooldown_hours: 24,
@@ -27,11 +31,18 @@ export function getCodexGuardConfig(cfg, env = process.env) {
   const enabled = envToggle === '0' || envToggle === 'false' || envToggle === 'off'
     ? false
     : raw.enabled !== false;
+  const softCap5h = clampInt(raw.soft_cap_5h, 10, 99, DEFAULT_CODEX_GUARD.soft_cap_5h);
+  const softCap7d = clampInt(raw.soft_cap_7d, 10, 99, DEFAULT_CODEX_GUARD.soft_cap_7d);
+  const resumeCap5h = Math.min(softCap5h, clampInt(raw.resume_cap_5h, 0, 99, Math.max(0, softCap5h - 8)));
+  const resumeCap7d = Math.min(softCap7d, clampInt(raw.resume_cap_7d, 0, 99, Math.max(0, softCap7d - 7)));
   return {
     enabled,
+    autoSwitchWorkSplit: raw.auto_switch_work_split !== false,
     maxConcurrencyPerAccount: clampInt(raw.max_concurrency_per_account, 1, 6, DEFAULT_CODEX_GUARD.max_concurrency_per_account),
-    softCap5h: clampInt(raw.soft_cap_5h, 10, 99, DEFAULT_CODEX_GUARD.soft_cap_5h),
-    softCap7d: clampInt(raw.soft_cap_7d, 10, 99, DEFAULT_CODEX_GUARD.soft_cap_7d),
+    softCap5h,
+    softCap7d,
+    resumeCap5h,
+    resumeCap7d,
     capBufferPct: clampInt(raw.cap_buffer_pct, 0, 20, DEFAULT_CODEX_GUARD.cap_buffer_pct),
     blockWhenAllCapped: raw.block_when_all_capped !== false,
     healthCooldownHours: clampInt(raw.health_cooldown_hours, 1, 168, DEFAULT_CODEX_GUARD.health_cooldown_hours),
@@ -57,7 +68,7 @@ export function isCodexTargetConfig(cfg, { model, cli } = /** @type {Record<stri
   return isCodexModel(tierModel);
 }
 
-function parseQuotaWindows(entry) {
+function parseQuotaWindows(entry, nowMs = Date.now()) {
   const windows = Array.isArray(entry?.quota?.windows) ? entry.quota.windows : [];
   let used5h = null;
   let used7d = null;
@@ -65,14 +76,18 @@ function parseQuotaWindows(entry) {
   let resets7d = null;
   for (const w of windows) {
     const name = String(w?.name || '').toLowerCase();
-    const used = Number(w?.used);
-    if (!Number.isFinite(used)) continue;
+    const rawUsed = Number(w?.used);
+    if (!Number.isFinite(rawUsed)) continue;
+    const resetIso = typeof w?.resetsAt === 'string' ? w.resetsAt : null;
+    const resetMs = resetIso ? Date.parse(resetIso) : NaN;
+    // If Magpie hasn't re-polled quotas.json yet after a window's reset time passed, treat it as reset.
+    const effectiveUsed = (Number.isFinite(resetMs) && nowMs >= resetMs + 60_000) ? 0 : rawUsed;
     if (name.includes('5 hour') || name === '5h' || name.includes('primary')) {
-      used5h = used;
-      resets5h = w?.resetsAt || null;
+      used5h = effectiveUsed;
+      resets5h = resetIso;
     } else if (name.includes('7 day') || name === '7d' || name.includes('week') || name.includes('secondary')) {
-      used7d = used;
-      resets7d = w?.resetsAt || null;
+      used7d = effectiveUsed;
+      resets7d = resetIso;
     }
   }
   return {
@@ -188,7 +203,7 @@ export function readMagpieCodexPoolState({
     const benched = Number.isFinite(offUntilMs) && offUntilMs > nowMs;
     const enabled = hasExplicitOnFlag ? entry.on === true : entry.on !== false;
     const active = Boolean(enabled && !benched && !entry.lapsed && !entry.refused);
-    const quota = parseQuotaWindows(quotasDoc[`codex/${email}`]);
+    const quota = parseQuotaWindows(quotasDoc[`codex/${email}`], nowMs);
     const rawMagpieCap = Number(accountCaps[email]);
     const magpieCap = Number.isFinite(rawMagpieCap) && rawMagpieCap > 0 ? rawMagpieCap : null;
     const effectiveCap5h = magpieCap != null
@@ -197,9 +212,13 @@ export function readMagpieCodexPoolState({
     const effectiveCap7d = magpieCap != null
       ? Math.min(guardCfg.softCap7d, Math.max(1, magpieCap - guardCfg.capBufferPct))
       : guardCfg.softCap7d;
+    const effectiveResume5h = Math.min(guardCfg.resumeCap5h, Math.max(0, effectiveCap5h - 5));
+    const effectiveResume7d = Math.min(guardCfg.resumeCap7d, Math.max(0, effectiveCap7d - 5));
     const atSoftCap5h = quota.used5h != null && quota.used5h >= effectiveCap5h;
     const atSoftCap7d = quota.used7d != null && quota.used7d >= effectiveCap7d;
     const atSoftCap = atSoftCap5h || atSoftCap7d;
+    const belowResumeThreshold = (quota.used5h == null || quota.used5h <= effectiveResume5h)
+      && (quota.used7d == null || quota.used7d <= effectiveResume7d);
     const rawConc = Number(accountConcurrency[email]);
     const magpieConcurrency = Number.isFinite(rawConc) && rawConc > 0 ? Math.trunc(rawConc) : null;
     return {
@@ -217,10 +236,13 @@ export function readMagpieCodexPoolState({
       magpieCap,
       effectiveCap5h,
       effectiveCap7d,
+      effectiveResume5h,
+      effectiveResume7d,
       atSoftCap5h,
       atSoftCap7d,
       atSoftCap,
       healthy: active && !atSoftCap,
+      readyToResume: active && belowResumeThreshold,
       magpieConcurrency,
     };
   });
@@ -410,4 +432,138 @@ export function applyCodexDispatchGuard({
     ? { action: 'fresh', reason: `${codexGuardHandoff.reason}_handoff`, prior_session_id: codexGuardHandoff.prior_session_id, bound_account: codexGuardHandoff.account, used_5h: codexGuardHandoff.used5h, used_7d: codexGuardHandoff.used7d }
     : null;
   return { rejectCandidate: false, codexGuardHandoff, handoffDecision, resume: nextResume, sessionId: nextSessionId, effectiveGoal };
+}
+
+export function resolveQuotaSwitchStatePath(configPath, env = process.env) {
+  return join(dirname(resolveConfigPath(configPath || env?.GEMPT_CONFIG)), 'codex-quota-switch.json');
+}
+
+function earliestNextResetIso(accounts, nowMs) {
+  let best = Infinity;
+  let bestIso = null;
+  for (const a of accounts) {
+    const candidates = a.active
+      ? [a.atSoftCap5h ? a.resets5h : null, a.atSoftCap7d ? a.resets7d : null, a.resets5h]
+      : [a.offUntil];
+    for (const iso of candidates) {
+      if (!iso) continue;
+      const ms = Date.parse(String(iso));
+      if (Number.isFinite(ms) && ms > nowMs && ms < best) {
+        best = ms;
+        bestIso = iso;
+      }
+    }
+  }
+  return bestIso;
+}
+
+export function resolveQuotaWorkSplit(cfg, {
+  configPath,
+  magpieConfigDir,
+  env = process.env,
+  model,
+  cli,
+  nowMs = Date.now(),
+  persist = true,
+} = /** @type {Record<string, any>} */ ({})) {
+  const configured = getWorkSplit(cfg);
+  const statePath = resolveQuotaSwitchStatePath(configPath, env);
+  const guardCfg = getCodexGuardConfig(cfg, env);
+  const base = {
+    configured,
+    effective: configured,
+    autoSuspended: false,
+    autoResumed: false,
+    reason: 'configured',
+    healthyCount: null,
+    activeCount: null,
+    totalCount: null,
+    nextResetAt: null,
+    statePath,
+  };
+
+  // Manual OFF ('gemini') always stays OFF; never override explicit user choice.
+  if (configured === 'gemini') {
+    if (persist) {
+      const prev = readJsonSafe(statePath);
+      if (prev?.auto_suspended) {
+        try { atomicJson(statePath, { version: 1, auto_suspended: false, cleared_reason: 'manual_gemini', updated_at: new Date(nowMs).toISOString() }); } catch { /* ignore */ }
+      }
+    }
+    return { ...base, reason: 'manual_off' };
+  }
+
+  if (!guardCfg.enabled || !guardCfg.autoSwitchWorkSplit || !isCodexTargetConfig(cfg, { model, cli })) {
+    return base;
+  }
+
+  const pool = readMagpieCodexPoolState({ magpieConfigDir, env, cfg, nowMs });
+  if (!pool.available) return base;
+
+  const prev = readJsonSafe(statePath) || {};
+  const wasSuspended = prev.auto_suspended === true;
+  const healthyCount = pool.healthyAccounts.length;
+  const readyToResumeCount = pool.accounts.filter((a) => a.readyToResume).length;
+  const activeCount = pool.activeAccounts.length;
+  const totalCount = pool.totalAccounts;
+
+  let nextSuspended = wasSuspended;
+  let reason = 'quota_healthy';
+  let autoResumed = false;
+
+  if (healthyCount === 0) {
+    nextSuspended = true;
+    reason = activeCount === 0 ? 'all_codex_accounts_off_or_benched' : 'all_codex_accounts_at_soft_cap';
+  } else if (wasSuspended) {
+    if (readyToResumeCount > 0) {
+      nextSuspended = false;
+      autoResumed = true;
+      reason = 'codex_quota_recovered';
+    } else {
+      nextSuspended = true;
+      reason = 'waiting_resume_hysteresis';
+    }
+  }
+
+  const nextResetAt = nextSuspended ? earliestNextResetIso(pool.accounts, nowMs) : null;
+  if (persist && (nextSuspended !== wasSuspended || (nextSuspended && prev.configured_work_split !== configured))) {
+    try {
+      atomicJson(statePath, {
+        version: 1,
+        auto_suspended: nextSuspended,
+        configured_work_split: configured,
+        reason,
+        healthy_accounts: healthyCount,
+        active_accounts: activeCount,
+        next_reset_at: nextResetAt,
+        ...(nextSuspended ? { suspended_at: prev.suspended_at || new Date(nowMs).toISOString() } : { resumed_at: new Date(nowMs).toISOString() }),
+        updated_at: new Date(nowMs).toISOString(),
+      });
+    } catch { /* non-fatal state cache */ }
+  }
+
+  return {
+    ...base,
+    effective: nextSuspended ? 'gemini' : configured,
+    autoSuspended: nextSuspended,
+    autoResumed,
+    reason,
+    healthyCount,
+    activeCount,
+    totalCount,
+    nextResetAt,
+    resumeCap5h: guardCfg.resumeCap5h,
+    softCap5h: guardCfg.softCap5h,
+  };
+}
+
+export function formatQuotaFallbackBanner(quotaSwitch) {
+  const resetHint = quotaSwitch?.nextResetAt ? ` (next reset: ${quotaSwitch.nextResetAt})` : '';
+  const target = quotaSwitch?.configured || 'balanced';
+  const resumePct = quotaSwitch?.resumeCap5h ?? DEFAULT_CODEX_GUARD.resume_cap_5h;
+  return `[GemPT Auto-Fallback → Gemini] Codex accounts unavailable (${quotaSwitch?.reason || 'soft_cap'}, active=${quotaSwitch?.activeCount ?? 0}, healthy=0)${resetHint}. Handle work directly in Gemini; GemPT will auto-resume '${target}' once an active account is <=${resumePct}%.`;
+}
+
+export function formatQuotaResumedBanner(quotaSwitch) {
+  return `[GemPT Auto-Resumed → ${quotaSwitch?.effective || 'balanced'}] Codex quota recovered (${quotaSwitch?.healthyCount ?? 1} healthy account(s) available).`;
 }

@@ -21,7 +21,7 @@ import { getWorker, retireChildWorkers, setSwarmTitle, upsertWorker, upsertRunLi
 import { finalizeQualityGates, hasQualityGates, removeVerificationPacket } from './runs-gates.mjs';
 import { acquirePooledWorker } from './exec-pool.mjs';
 import { evaluateEconomist } from './economist.mjs';
-import { validateExplicitModel } from './magpie.mjs'; import { applyCodexDispatchGuard } from './codex-guard.mjs';
+import { validateExplicitModel } from './magpie.mjs'; import { applyCodexDispatchGuard, resolveQuotaWorkSplit } from './codex-guard.mjs';
 import { recordEconomistDecision, updateEconomistActualUsage } from './economist-telemetry.mjs';
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
@@ -649,7 +649,7 @@ export async function dispatchRun(args, {
         }
         economistDecision = await evaluateEconomist({
           goal: args.goal, context: args.context, constraints: args.constraints,
-          access: isReadOnly ? 'inspect' : 'change', workspace, workSplit: getWorkSplit(preCfg),
+          access: isReadOnly ? 'inspect' : 'change', workspace, workSplit: resolveQuotaWorkSplit(preCfg, { configPath: config, magpieConfigDir, env, model: args.model, cli: args.cli, persist: false }).effective,
           allowUpgrade: !legacyNative, explicitSessionId: resume, explicitFresh: Boolean(args.fresh),
           explicitTier: args.tier || undefined, explicitModel: args.model || undefined,
           explicitFamily: args.gemini_family || undefined, explicitEffort: args.reasoning_effort || undefined,
@@ -671,7 +671,7 @@ export async function dispatchRun(args, {
       }
       const cfg = resolveEffectiveConfig(raw, policyHost);
       validateExplicitModel(args.model, cfg);
-      const workSplit = getWorkSplit(cfg);
+      const workSplit = resolveQuotaWorkSplit(cfg, { configPath: config, magpieConfigDir, env, model: args.model, cli: args.cli }).effective;
       const hostRoot = !args.swarm_id && !swarmWake && !swarmFork && !workflowParent;
       const lead = hostRoot && workSplit === 'autopilot';
       const bypass = workSplitBypass(config, policyHost, workSplit);

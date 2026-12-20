@@ -19,6 +19,7 @@ import {
   resolveConfigPath, resolveMagpieConfigDir, resolveSessionsDir, validateEffortSettings, withConfigTransaction,
 } from '../../core/config.mjs';
 import { detectAvailableRunners } from '../../core/runners/registry.mjs';
+import { resolveQuotaWorkSplit } from '../../core/codex-guard.mjs';
 import {
   dedupe, defaultGatewayFromEnv, findApiBackup, magpieCatalogFingerprint, pickDelegatePlan, pickSubscriptionPlan,
   probeMagpie, resolveExcludedTokens, resolveMagpieApiKey, resolveMediaSettings,
@@ -204,12 +205,21 @@ function savedScopes(data) {
 export function readRoutingSummary({ configPath, magpieConfigDir, conversationId, scope } = /** @type {Record<string, any>} */ ({})) {
   const { path, config, url } = gateway(configPath);
   const policy = pagePolicy(config, conversationId, scope);
-  const profile = getWorkSplit(policy.config);
+  const quotaSwitch = resolveQuotaWorkSplit(policy.config, { configPath: path, magpieConfigDir, persist: false });
+  const profile = quotaSwitch.effective;
   const result = cachedProbe(path, url, config, magpieConfigDir);
   return {
     ui: { language: getUiLanguage(config) },
     ...policy.fields,
-    routing: { profile, label: WORKLOAD.profiles[profile].label, concurrency: getConcurrency(policy.config) },
+    routing: {
+      profile,
+      configured_profile: quotaSwitch.configured,
+      auto_suspended: quotaSwitch.autoSuspended,
+      auto_suspend_reason: quotaSwitch.autoSuspended ? quotaSwitch.reason : null,
+      next_reset_at: quotaSwitch.nextResetAt,
+      label: WORKLOAD.profiles[profile].label,
+      concurrency: getConcurrency(policy.config),
+    },
     magpie: { reachable: result?.reachable ?? null, url, error: result?.error || '' },
   };
 }
