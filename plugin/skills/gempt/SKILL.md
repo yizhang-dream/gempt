@@ -9,7 +9,7 @@ description: >-
 
 # gempt — Gemini × GPT 协作编排手册
 
-GemPT v1.0.2（Node `>= 22.13.0`）提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 11 种执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）及 Hydrogen/Neon/Carbon 家族配对。启用本插件后 `rules/AGENTS.md` 常驻生效。
+GemPT v1.0.2（Node `>= 22.13.0`）提供 `gpt_swarm`、`gpt_board`、`gpt_run`、`gpt_ask`、`gpt_ctl`，支持 13 种执行 CLI（`codex` / `opencode` / `claude` / `gemini` / `pi` / `step` / `acp` / `cursor` / `kimi` / `grok` / `kilo` / `copilot` / `qoder`）及 Hydrogen/Neon/Carbon 家族配对。启用本插件后 `rules/AGENTS.md` 常驻生效。
 
 ## 1. 首次配置
 
@@ -57,7 +57,7 @@ GemPT v1.0.2（Node `>= 22.13.0`）提供 `gpt_swarm`、`gpt_board`、`gpt_run`�
 
 ## 4. 会话 Swarm 与消息板
 
-- **`gpt_swarm` & `gpt_board`**：`action="title"|"plan"|"add"|"status"|"model"|"kill"|"channel"` 规划多 CLI 工位；`gpt_board` 通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 执行 `gempt-wait --board <swarm_id>` 等候。锁定 `execution.default_cli` 时禁止传其他 `cli` 绕过报错。
+- **`gpt_swarm` & `gpt_board`**：`gpt_swarm` 用 `action="title"|"plan"|"add"|"status"|"model"|"kill"|"channel"` 规划多 CLI 工位，`gpt_board` 用 `action="post"|"read"|"wait"|"roster"` 读写协作板；通过 `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=600)` 执行 `gempt-wait --board <swarm_id>` 等候。锁定 `execution.default_cli` 时禁止传其他 `cli` 绕过报错。
 - **角色工位**：`role="monitor"`（零 LLM 巡检停摆发 `@target [stall]`）；`role="narrator"`（只读更新 Overview 卡片）。
 - **板边界与缓存前缀**：显式 Swarm 与 Autopilot 接入 `swarm.sqlite`（`codex`/`claude`/`opencode` 用原生板工具，其余用 `gempt board`）；原生 `/swarm`（`board.jsonl`）与 GemPT 独立不互醒。热分叉传 `fork="<member>"`，仅多 worktree 并行才前置短只读 `scout` 再 `fork="scout", workspace="share"`；>120k token 优先摘要交接。同批同模型把公共上下文放 `brief`；克制 `@name`、用 `#seq` 与 `channel` 分区；`gpt_ask` 保持 `file_paths` 集合稳定以复用缓存前缀。
 - **手动 AGY `/swarm`**：执行 `gempt run --cwd "$PWD" --workspace inherit --host <coordinator_id> --title <name> --goal -` 后跑返回的 `wait_command`。
