@@ -118,8 +118,15 @@ function readMagpieAccountProxies(magpieConfigDir) {
   return map;
 }
 
-function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 45_000 }) {
+function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 30_000 }) {
   return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      fn(val);
+    };
     const target = new URL(targetUrl);
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
     const reqHeaders = {
@@ -127,8 +134,18 @@ function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 45_0
       'Content-Type': 'application/json',
       'Content-Length': String(payload.length),
     };
+    let activeReq = null;
+    let activeConnect = null;
+    let activeSock = null;
+    const hardTimer = setTimeout(() => {
+      try { activeReq?.destroy(); } catch { /* ignore */ }
+      try { activeConnect?.destroy(); } catch { /* ignore */ }
+      try { activeSock?.destroy(); } catch { /* ignore */ }
+      finish(rejectPromise, new Error('probe_hard_timeout'));
+    }, timeoutMs + 5_000);
 
     const sendOverTls = (socket) => {
+      activeSock = socket;
       const req = https.request({
         hostname: target.hostname,
         port: target.port || 443,
@@ -140,16 +157,24 @@ function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 45_0
       }, (res) => {
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
+        res.on('error', (err) => finish(rejectPromise, err));
         res.on('end', () => {
-          resolvePromise({
+          finish(resolvePromise, {
             status: res.statusCode || 0,
             headers: res.headers,
             text: Buffer.concat(chunks).toString('utf8'),
           });
         });
+        res.on('close', () => {
+          if (!res.complete) finish(rejectPromise, new Error('response_closed_early'));
+        });
       });
-      req.on('timeout', () => req.destroy(new Error('probe_timeout')));
-      req.on('error', rejectPromise);
+      activeReq = req;
+      req.on('timeout', () => { req.destroy(); finish(rejectPromise, new Error('probe_timeout')); });
+      req.on('error', (err) => finish(rejectPromise, err));
+      req.on('close', () => {
+        if (!settled) finish(rejectPromise, new Error('request_closed_without_response'));
+      });
       req.write(payload);
       req.end();
     };
@@ -166,18 +191,27 @@ function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 45_0
       path: `${target.hostname}:${target.port || 443}`,
       timeout: timeoutMs,
     });
+    activeConnect = connectReq;
     connectReq.on('connect', (res, sock) => {
+      activeSock = sock;
       if (res.statusCode !== 200) {
         sock.destroy();
-        rejectPromise(new Error(`proxy_connect_${res.statusCode}`));
+        finish(rejectPromise, new Error(`proxy_connect_${res.statusCode}`));
         return;
       }
       const tlsSock = tls.connect({ socket: sock, servername: target.hostname });
-      tlsSock.on('error', rejectPromise);
+      activeSock = tlsSock;
+      tlsSock.on('error', (err) => finish(rejectPromise, err));
+      tlsSock.on('close', () => {
+        if (!settled) finish(rejectPromise, new Error('tls_closed_early'));
+      });
       sendOverTls(tlsSock);
     });
-    connectReq.on('timeout', () => connectReq.destroy(new Error('proxy_timeout')));
-    connectReq.on('error', rejectPromise);
+    connectReq.on('timeout', () => { connectReq.destroy(); finish(rejectPromise, new Error('proxy_timeout')); });
+    connectReq.on('error', (err) => finish(rejectPromise, err));
+    connectReq.on('close', () => {
+      if (!settled && !activeReq) finish(rejectPromise, new Error('proxy_closed_before_connect'));
+    });
     connectReq.end();
   });
 }
