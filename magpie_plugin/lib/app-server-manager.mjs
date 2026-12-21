@@ -9,6 +9,7 @@ import { defaultGatewayFromEnv, resolveMagpieApiKey } from '../../core/magpie.mj
 import { appServerStatePath, connectAppServer } from './app-server-client.mjs';
 import { codexEnvironment, launchDetached, matchesAppServerProcess, pidAlive, terminateAppServer, waitForProcessExit } from './app-server-process.mjs';
 import { codexAppServerExtraArgs, readJsonSafe, resolveConfigPath } from '../../core/config.mjs';
+import { getCodexGuardConfig } from '../../core/codex-guard.mjs';
 import { detectCodexBinary, resolveCodexInvocation } from '../../core/runners/codex-binary.mjs';
 import { configDiagnostic } from './codex-diagnostics.mjs';
 import { interruptRun as interruptCoreRun } from '../../core/runs.mjs';
@@ -235,6 +236,10 @@ export function createAppServerManager({
   function currentGatewayConfig() {
     const raw = readJsonSafe(config) || {};
     const { url, key } = resolveProxyTarget(raw);
+    const guardCfg = getCodexGuardConfig(raw, env);
+    const useProxy = Boolean(proxyBaseUrl) && !guardCfg.nativeAppServerPassthrough;
+    const effectiveBaseUrl = useProxy ? proxyBaseUrl : `${url}/v1`;
+    const effectiveGatewayToken = useProxy ? (proxyToken || key) : key;
     const cliPath = raw.execution?.cli_paths?.codex || raw.codex?.cli_path;
     const extraArgs = codexAppServerExtraArgs(raw.codex?.extra_args);
     const { childEnv, ...home } = codexEnvironment(config, env, raw.magpie?.api_key_env);
@@ -242,9 +247,15 @@ export function createAppServerManager({
     const identity = { codex_bin_path: binary.path, codex_bin_mtime_ms: binary.mtimeMs, codex_bin_size: binary.size,
       codex_version: binary.version, ...home };
     const proxy = Object.entries(childEnv).filter(([name]) => /^(?:http|https|all|no)_proxy$/i.test(name)).sort();
-    const hash = createHash('sha256').update(JSON.stringify([2, identity, extraArgs, url, key, proxyBaseUrl, proxyToken, proxy])).digest('hex');
+    const hash = createHash('sha256').update(JSON.stringify([
+      3, identity, extraArgs, url, key,
+      useProxy ? proxyBaseUrl : null,
+      useProxy ? proxyToken : null,
+      useProxy,
+      proxy,
+    ])).digest('hex');
     onProxyTarget?.({ url, key });
-    return { binary, identity, childEnv, url, key, extraArgs, hash };
+    return { binary, identity, childEnv, url, key, extraArgs, hash, useProxy, effectiveBaseUrl, effectiveGatewayToken };
   }
 
   async function probeConnection(target, timeoutMs = 800) {
@@ -262,7 +273,7 @@ export function createAppServerManager({
   }
 
   async function start(admittingRun) {
-    const { binary, identity, childEnv, url, key: gatewayKey, extraArgs, hash: cfgHash } = currentGatewayConfig();
+    const { binary, identity, childEnv, url, key: gatewayKey, extraArgs, hash: cfgHash, useProxy, effectiveBaseUrl, effectiveGatewayToken } = currentGatewayConfig();
     gatewayUrl = url;
     if (!ownsLock && !claim()) {
       // Another plugin host owns the app-server, including during its restart.
@@ -327,13 +338,13 @@ export function createAppServerManager({
       const launch = resolveCodexInvocation(cli, childEnv);
       const args = ['app-server', ...extraArgs, '--listen', wsUrl, '--ws-auth', 'capability-token', '--ws-token-file', tokenFile,
         '-c', 'model_providers.gempt_gateway.name="Magpie"',
-        '-c', 'model_providers.gempt_gateway.base_url=' + JSON.stringify(proxyBaseUrl || gatewayUrl + '/v1'),
+        '-c', 'model_providers.gempt_gateway.base_url=' + JSON.stringify(effectiveBaseUrl),
         '-c', 'model_providers.gempt_gateway.wire_api="responses"', '-c', 'model_provider="gempt_gateway"'];
-      if (proxyBaseUrl) {
+      if (useProxy) {
         args.push('-c', 'model_providers.gempt_gateway.supports_websockets=false');
       }
-      if (proxyToken || gatewayKey) {
-        childEnv.GEMPT_APP_SERVER_GATEWAY_TOKEN = proxyToken || gatewayKey;
+      if (effectiveGatewayToken) {
+        childEnv.GEMPT_APP_SERVER_GATEWAY_TOKEN = effectiveGatewayToken;
         args.push('-c', 'model_providers.gempt_gateway.env_key="GEMPT_APP_SERVER_GATEWAY_TOKEN"');
       }
       const spawnOpts = { cwd: identity.codex_home, env: childEnv, windowsHide: true, detached: true,
@@ -351,8 +362,9 @@ export function createAppServerManager({
         pid: spawned.pid,
         port: picked,
         gateway_url: gatewayUrl,
-        ...(proxyBaseUrl ? { proxy_port: Number(new URL(proxyBaseUrl).port) } : {}),
+        ...(useProxy && proxyBaseUrl ? { proxy_port: Number(new URL(proxyBaseUrl).port) } : {}),
         managed_ipc: Boolean(proxyBaseUrl),
+        native_passthrough: !useProxy,
         ...identity,
         config_hash: cfgHash,
         process_marker: basename(tokenFile),
@@ -367,7 +379,7 @@ export function createAppServerManager({
       let configFailureTimer;
       spawned.stderr?.on('data', (chunk) => {
         stderr = (stderr + String(chunk)).slice(-8192);
-        for (const secret of [token, proxyToken, gatewayKey]) if (secret) stderr = stderr.replaceAll(secret, '[redacted]');
+        for (const secret of [token, proxyToken, gatewayKey, effectiveGatewayToken]) if (secret) stderr = stderr.replaceAll(secret, '[redacted]');
         const fatal = configDiagnostic(stderr, next);
         if (!fatal || child !== spawned) return;
         clearTimeout(configFailureTimer);
@@ -386,7 +398,7 @@ export function createAppServerManager({
         try { if (existsSync(tokenFile)) unlinkSync(tokenFile); } catch { /* Retried on stop. */ }
         if (stopped) return;
         if (Date.now() - startedAt > 30000) failures = 0;
-        for (const secret of [token, proxyToken, gatewayKey]) {
+        for (const secret of [token, proxyToken, gatewayKey, effectiveGatewayToken]) {
           if (secret) message = message.replaceAll(secret, '[redacted]');
         }
         startupError = error = message;

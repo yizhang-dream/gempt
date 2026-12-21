@@ -167,6 +167,7 @@ test('resident Codex proxy authenticates IPC and bearer separately and streams m
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
   const configPath = join(root, 'config.json');
   writeFileSync(configPath, JSON.stringify({ codex: { cli_path: codexFixture },
+    routing_policy: { codex_guard: { native_app_server_passthrough: false } },
     magpie: { base_url: 'http://127.0.0.1:' + gateway.address().port, api_key: 'upstream-test' } }));
   let bearer;
   const appChild = Object.assign(new EventEmitter(), { pid: process.pid, stderr: new EventEmitter() });
@@ -358,6 +359,7 @@ for (const active of [false, true]) {
     });
     await new Promise((ready) => upstream.listen(0, '127.0.0.1', ready));
     const configure = (key) => writeFileSync(configPath, JSON.stringify({ codex: { cli_path: codexFixture },
+      routing_policy: { codex_guard: { native_app_server_passthrough: false } },
       magpie: { base_url: 'http://127.0.0.1:' + upstream.address().port, api_key: key } }));
     configure('initial-key');
     if (active) {
@@ -796,7 +798,7 @@ async function startMockAppServer({ port = 0, token = 'fixture-capability' } = {
         send({ id, result: { userAgent: 'mock' } });
       } else if (method === 'thread/start' || method === 'thread/resume') {
         if (method === 'thread/start') {
-          assert.equal(params.dynamicTools[0].name, 'ask_gemini');
+          if (params.dynamicTools) assert.equal(params.dynamicTools[0].name, 'ask_gemini');
           notify('thread/started', { thread: { id: MOCK_THREAD } });
         } else {
           assert.equal(params.threadId, MOCK_THREAD);
@@ -2143,7 +2145,7 @@ test('native Magpie tools: discover, status, consult (zero-config + resume + sec
 
   const app = await startMockAppServer();
   const appState = join(dir, 'app-server-connection.json');
-  const env = { ...process.env, GEMPT_APP_SERVER_STATE: appState, CODEX_CLI_PATH: codexFixture };
+  const env = { ...process.env, GEMPT_APP_SERVER_STATE: appState, GEMPT_CODEX_CONSULT_VIA_APP_SERVER: '0', CODEX_CLI_PATH: codexFixture };
   writeFileSync(appState, JSON.stringify({ ws_url: app.url, status: 'running', auth_token: 'fixture-capability',
     auth_header: 'Authorization', gateway_url: magpie.url }));
 
@@ -2576,8 +2578,8 @@ test('shared app-server manager launches once, authenticates, restarts and serve
     assert.equal(args.shift(), codexFixture);
     assert.deepEqual(args.slice(0, 2), ['app-server', '--listen']);
     assert.ok(args.includes('capability-token'));
-    assert.ok(args.some((arg) => /^model_providers\.gempt_gateway\.base_url="http:\/\/127\.0\.0\.1:\d+\/v1\/codex-proxy"$/.test(arg)));
-    assert.ok(args.includes('model_providers.gempt_gateway.supports_websockets=false'));
+    assert.ok(args.includes('model_providers.gempt_gateway.base_url=' + JSON.stringify(gateway.url + '/v1')));
+    assert.equal(args.includes('model_providers.gempt_gateway.supports_websockets=false'), false);
     assert.equal(opts.windowsHide, true);
     assert.equal(opts.env.NO_PROXY, '127.0.0.1,localhost,::1');
     assert.equal(opts.env.CODEX_SESSION_ID, undefined);

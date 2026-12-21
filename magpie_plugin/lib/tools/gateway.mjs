@@ -224,7 +224,7 @@ export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffo
 
 
 export function shouldRetryFallback(err) {
-  if (err?.code === 'ERR_GEMPT_RESPONSE_TOO_LARGE') return false;
+  if (err?.code === 'ERR_GEMPT_RESPONSE_TOO_LARGE' || err?.name === 'AbortError') return false;
   const code = err?.statusCode;
   if (code === 429) return true;
   if (Number.isFinite(code) && code >= 500) return true;

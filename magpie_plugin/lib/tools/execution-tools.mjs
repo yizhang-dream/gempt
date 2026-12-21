@@ -3,6 +3,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { readNativeRun, startNativeRun, waitForNativeRun } from '../native-runs.mjs';
 import { findCodexCli } from '../app-server-manager.mjs';
+import { callCodexAppServerConsult, probeConsultAppServer } from '../app-server-consult.mjs';
 import { TurnInterrupted } from '../app-server-run.mjs';
 import { detectAvailableRunners, nativeSessionId } from '../../../core/runners/registry.mjs';
 import { listActiveRoster, runCancelRequested, runDirectory, saveRun } from '../../../core/runs.mjs';
@@ -25,6 +26,7 @@ import {
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
 import { assertCuaDispatchAllowed } from '../../../core/cua.mjs';
+import { getCodexGuardConfig, isCodexModel, readMagpieCodexPoolState } from '../../../core/codex-guard.mjs';
 import {
   TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
   pickSubscriptionPlan, probeMagpie, readJsonSafe, readState, resolveConfigPath,
@@ -275,6 +277,56 @@ export function createExecutionTools({
         const baseInstructions = resolved.tier === 'chore'
           ? 'Be concise, faithful to exact facts, and omit conversational filler.'
           : CONSULT_SYSTEM_PROMPT;
+        const guardCfg = getCodexGuardConfig(runtime.cfg, env);
+        const callConsultCandidate = async ({ model: targetModel, messages: callMessages, instructions: callInstructions, cacheKey: callCacheKey, signal: callSignal }) => {
+          if (isCodexModel(targetModel) && guardCfg.consultViaAppServer) {
+            const availability = probeConsultAppServer({
+              configPath: runtime.configPath,
+              baseUrl: runtime.baseUrl,
+              env,
+            });
+            if (availability.ready) {
+              return callCodexAppServerConsult({
+                state: availability.state,
+                baseUrl: runtime.baseUrl,
+                model: targetModel,
+                messages: callMessages,
+                reasoningEffort: effort,
+                instructions: callInstructions,
+                maxOutputTokens: maxTokens,
+                cwd: validatedCwd || priorSession?.cwd || '',
+                timeoutSec,
+                signal: callSignal,
+              });
+            }
+            if (guardCfg.enabled && readMagpieCodexPoolState({
+              magpieConfigDir: resolvedMagpieDir,
+              baseUrl: runtime.baseUrl,
+              env,
+              cfg: runtime.cfg,
+            }).available) {
+              throw Object.assign(
+                new Error(
+                  `[GemPT Codex Guard] Refusing bare HTTP /v1/responses call for '${targetModel}' while Codex OAuth pool is active and shared codex app-server is unavailable (${availability.reason}). `
+                  + 'Start or restart the Magpie GemPT plugin so codex app-server is running, or disable routing_policy.codex_guard.consult_via_app_server.',
+                ),
+                { code: 'ERR_GEMPT_CODEX_APP_SERVER_REQUIRED' },
+              );
+            }
+          }
+          return caller({
+            cacheKey: callCacheKey,
+            baseUrl: runtime.baseUrl,
+            apiKey: runtime.apiKey,
+            model: targetModel,
+            messages: callMessages,
+            reasoningEffort: effort,
+            instructions: callInstructions,
+            maxOutputTokens: maxTokens,
+            timeoutSec,
+            signal: callSignal,
+          });
+        };
 
         if (consultMode !== 'consult' || explicitModels.length > 0) {
           let selected;
@@ -304,16 +356,11 @@ export function createExecutionTools({
             breaker: sharedBreaker,
             pricingConfig: runtime.cfg,
             signal: callCtx?.signal || null,
-            caller: ({ model, messages: modeMessages, instructions: modeInstructions, signal }) => caller({
+            caller: ({ model, messages: modeMessages, instructions: modeInstructions, signal }) => callConsultCandidate({
               cacheKey: createHash('sha256').update(JSON.stringify([cacheKey, model])).digest('hex'),
-              baseUrl: runtime.baseUrl,
-              apiKey: runtime.apiKey,
               model,
               messages: modeMessages,
-              reasoningEffort: effort,
               instructions: modeInstructions,
-              maxOutputTokens: maxTokens,
-              timeoutSec,
               signal,
             }),
           });
@@ -458,16 +505,11 @@ export function createExecutionTools({
           const cand = candidates[idx];
           attemptedModels.push(cand);
           try {
-            reply = await caller({
+            reply = await callConsultCandidate({
               cacheKey,
-              baseUrl: runtime.baseUrl,
-              apiKey: runtime.apiKey,
               model: cand,
               messages,
-              reasoningEffort: effort,
-              instructions: resolved.tier === 'chore' ? 'Be concise, faithful to exact facts, and omit conversational filler.' : CONSULT_SYSTEM_PROMPT,
-              maxOutputTokens: maxTokens,
-              timeoutSec,
+              instructions: baseInstructions,
               signal: callCtx?.signal || null,
             });
             usedModel = cand;
@@ -546,6 +588,7 @@ export function createExecutionTools({
               warnings, attempted_models: attemptedModels, elapsed_sec: elapsedSec,
               ...(tps != null ? { output_tokens_per_sec: tps, tokens_per_sec: tps } : {}),
               usage: reply.usage, response_id: reply.responseId,
+              ...(reply.transport ? { transport: reply.transport } : {}),
             },
           },
         });
@@ -578,6 +621,7 @@ export function createExecutionTools({
           elapsed_sec: Number(elapsedSec.toFixed(2)),
           ...(tps != null ? { tokens_per_sec: tps } : {}),
           usage: reply.usage,
+          ...(reply.transport ? { transport: reply.transport } : {}),
           warnings,
           agent,
           config_source: runtime.configSource,

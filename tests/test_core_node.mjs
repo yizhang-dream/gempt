@@ -1439,6 +1439,7 @@ async function appFixture(t, f, controls = {}) {
   const packets = [];
   const turns = new Map();
   const sockets = new Set();
+  const ephemeralThreads = new Set();
   const openThread = threadFixture();
   let turnCount = 0;
   const server = createServer((req, res) => {
@@ -1476,6 +1477,9 @@ async function appFixture(t, f, controls = {}) {
           return send({ id, error: { code: -32601, message: 'Unknown method thread/fork' } });
         }
         result = openThread(method, params);
+        if (method === 'thread/start' && params.ephemeral === true && result?.thread?.id) {
+          ephemeralThreads.add(result.thread.id);
+        }
         if (method === 'thread/resume' && controls.resumeSandbox) result.sandbox.type = controls.resumeSandbox;
         if (method === 'thread/fork' && controls.forkSandbox) result.sandbox.type = controls.forkSandbox;
         if (method === 'thread/resume' && controls.completeOnRejoin) {
@@ -1495,7 +1499,8 @@ async function appFixture(t, f, controls = {}) {
         const threadId = params.threadId;
         const event = (method, params) => send({ method, params: { threadId, turnId, ...params } });
         turns.set(turnId, (status) => {
-          if (status === 'completed') event('item/completed', { item: { id: 'answer', type: 'agentMessage', text: 'Prior finding: verify the result.' } });
+          const replyText = ephemeralThreads.has(threadId) ? 'Consult answer.' : 'Prior finding: verify the result.';
+          if (status === 'completed') event('item/completed', { item: { id: 'answer', type: 'agentMessage', text: replyText } });
           event('turn/completed', { turn: { id: turnId, status } });
           turns.delete(turnId);
         });

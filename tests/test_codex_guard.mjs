@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,12 +9,17 @@ import {
   buildCodexSoftCapHandoffGoal,
   computeCodexWorkerCeiling,
   evaluateCodexSessionResume,
+  getCodexGuardConfig,
   readMagpieCodexPoolState,
   resolveQuotaWorkSplit,
 } from '../core/codex-guard.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkCooldownGate, runCodexHealthCheck } from '../core/codex-health.mjs';
+import { CODEX_CLIENT_NAME, connectAppServer, resolveCodexClientInfo } from '../magpie_plugin/lib/app-server-client.mjs';
+import { createAppServerManager } from '../magpie_plugin/lib/app-server-manager.mjs';
+import { createExecutionTools } from '../magpie_plugin/lib/tools.mjs';
+import { serveAppServerSocket, threadFixture } from './app-server-fixture.mjs';
 
 function makeMagpieFixture(t, { logins, providers, quotas = {}, affinity = {} }) {
   const dir = mkdtempSync(join(tmpdir(), 'gempt-codex-guard-'));
@@ -252,4 +259,188 @@ test('work_split_hook lifts Gemini gates on Codex quota exhaustion and auto-resu
   const tool2 = runHook({ hookEventName: 'PreToolUse', conversationId: 'conv-auto-1', workspacePaths: [dir], toolCall: { name: 'edit_file', args: { Path: join(dir, 'app.js'), Target: 'a', Replacement: 'b' } } });
   assert.equal(tool2.decision, 'deny');
   assert.match(tool2.reason, /Balanced Write Gate/);
+});
+
+test('Route A: app-server-client uses official codex_vscode clientInfo and app-server-manager defaults to native passthrough', async (t) => {
+  assert.deepEqual(resolveCodexClientInfo({ codex_version: 'codex-cli 0.177.4' }), { name: CODEX_CLIENT_NAME, version: '0.177.4' });
+  assert.equal(resolveCodexClientInfo({}).name, 'codex_vscode');
+  assert.equal(getCodexGuardConfig({}).nativeAppServerPassthrough, true);
+  assert.equal(getCodexGuardConfig({}).consultViaAppServer, true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-route-a-mgr-'));
+  const codexFixture = fileURLToPath(new URL('./codex-cli-fixture.mjs', import.meta.url));
+  const configPath = join(dir, 'config.json');
+  const statePath = join(dir, 'app-server.json');
+  writeFileSync(configPath, JSON.stringify({
+    codex: { cli_path: codexFixture },
+    magpie: { base_url: 'http://127.0.0.1:3425', api_key: 'magpie-live-key' },
+  }));
+
+  const captured = [];
+  const manager = createAppServerManager({
+    configPath,
+    sessionsDir: join(dir, 'sessions'),
+    proxyBaseUrl: 'http://127.0.0.1:3498/v1/codex-proxy',
+    proxyToken: 'proxy-only-token',
+    env: { ...process.env, GEMPT_APP_SERVER_STATE: statePath },
+    connect: async () => ({ close() {} }),
+    terminateProcess() {},
+    spawnProcess(_bin, args, opts) {
+      captured.push({ args: [...args], token: opts.env.GEMPT_APP_SERVER_GATEWAY_TOKEN });
+      return Object.assign(new EventEmitter(), { pid: process.pid, stderr: new EventEmitter() });
+    },
+  });
+  t.after(async () => {
+    await manager.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const status = await manager.ensureRunning();
+  assert.equal(status.running, true, status.error);
+  assert.equal(captured.length, 1);
+  assert.ok(captured[0].args.includes('model_providers.gempt_gateway.base_url="http://127.0.0.1:3425/v1"'));
+  assert.equal(captured[0].args.includes('model_providers.gempt_gateway.supports_websockets=false'), false);
+  assert.equal(captured[0].token, 'magpie-live-key');
+  const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(persisted.native_passthrough, true);
+  assert.equal(persisted.managed_ipc, true);
+  assert.equal(persisted.proxy_port, undefined);
+});
+
+test('Route A: gpt_ask routes codex/* through codex app-server with zero bare HTTP calls, keeps non-Codex on HTTP, and fails closed if OAuth pool is active without app-server', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-route-a-consult-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const magpieDir = join(dir, 'magpie');
+  const gemptDir = join(dir, 'gempt');
+  const sessionsDir = join(dir, 'sessions');
+  const repoDir = join(dir, 'workspace');
+  mkdirSync(magpieDir, { recursive: true });
+  mkdirSync(gemptDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+
+  const httpRequests = [];
+  const rpcPackets = [];
+  const openThread = threadFixture();
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      httpRequests.push({ path: req.url, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/v1/chat/completions') {
+        res.end(JSON.stringify({
+          id: 'chat-non-codex',
+          model: body.model,
+          choices: [{ finish_reason: 'stop', message: { content: 'non-codex-http-reply' } }],
+          usage: { prompt_tokens: 8, completion_tokens: 4 },
+        }));
+      } else {
+        res.end(JSON.stringify({
+          id: 'resp-should-not-happen',
+          status: 'completed',
+          model: body.model,
+          output_text: 'bare-http-leak',
+        }));
+      }
+    });
+  });
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    serveAppServerSocket(req, socket, (packet, send) => {
+      rpcPackets.push(packet);
+      const { id, method, params } = packet;
+      if (method === 'initialized') return;
+      if (method === 'initialize') {
+        send({ id, result: { userAgent: `${params.clientInfo.name}/${params.clientInfo.version}` } });
+        return;
+      }
+      if (method === 'thread/start') {
+        send({ id, result: openThread(method, params) });
+        return;
+      }
+      if (method === 'turn/start') {
+        const threadId = params.threadId;
+        const turnId = 'turn-consult-1';
+        send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+        send({ method: 'turn/started', params: { threadId, turnId, turn: { id: turnId, status: 'inProgress' } } });
+        send({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: { inputTokens: 15, outputTokens: 7 } } } });
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'msg-1', delta: 'native-app-server-consult-answer' } });
+        send({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed' } } });
+        return;
+      }
+      send({ id, result: {} });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const s of sockets) s.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  writeFileSync(join(magpieDir, 'gateway.json'), JSON.stringify({ addr: `127.0.0.1:${port}` }));
+  writeFileSync(join(magpieDir, 'logins.json'), JSON.stringify([
+    { id: 'a1', agent: 'codex', user: 'live@example.com', plan: 'plus', on: true },
+  ]));
+  writeFileSync(join(magpieDir, 'providers.json'), JSON.stringify({ providers: [{ id: 'codex' }] }));
+
+  const cfgPath = join(gemptDir, 'config.json');
+  writeFileSync(cfgPath, JSON.stringify({
+    magpie: { base_url: baseUrl },
+    routing_policy: { default_tier: 'sonnet', work_split: 'balanced', auto_effort: false },
+    tiers: { sonnet: { consult_model: 'codex/gpt-6.3-astra', reasoning_effort: 'high' } },
+    utility: { model: 'westlake-a/deepseek-v4.1-flash', api_mode: 'chat', reasoning_effort: 'low' },
+  }));
+
+  const statePath = join(gemptDir, 'app-server.json');
+  writeFileSync(statePath, JSON.stringify({
+    status: 'running',
+    ws_url: `ws://127.0.0.1:${port}`,
+    auth_header: 'Authorization',
+    auth_token: 'consult-token',
+    gateway_url: baseUrl,
+    codex_version: 'codex-cli 0.177.4',
+    codex_home: gemptDir,
+  }));
+
+  const env = { ...process.env, GEMPT_CONFIG: cfgPath, GEMPT_APP_SERVER_STATE: statePath, MAGPIE_CONFIG_DIR: magpieDir };
+  const tools = createExecutionTools({ configPath: cfgPath, sessionsDir, magpieConfigDir: magpieDir, env });
+
+  // 1. Direct connectAppServer sends official clientInfo
+  const probeClient = await connectAppServer(JSON.parse(readFileSync(statePath, 'utf8')));
+  probeClient.close();
+  const initPacket = rpcPackets.find((p) => p.method === 'initialize');
+  assert.deepEqual(initPacket.params.clientInfo, { name: 'codex_vscode', version: '0.177.4' });
+
+  // 2. codex/* gpt_ask routes through app-server with ZERO bare HTTP /v1/responses calls
+  const codexReply = await tools.consult.execute({ goal: 'Check architecture', cwd: repoDir });
+  assert.equal(codexReply.transport, 'app-server');
+  assert.match(codexReply.text, /native-app-server-consult-answer/);
+  assert.equal(httpRequests.length, 0);
+  const startPacket = rpcPackets.find((p) => p.method === 'thread/start');
+  assert.equal(startPacket.params.sandbox, 'read-only');
+  assert.equal(startPacket.params.ephemeral, true);
+  assert.equal(startPacket.params.approvalPolicy, 'never');
+  assert.equal(startPacket.params.model, 'codex/gpt-6.3-astra');
+  const turnPacket = rpcPackets.find((p) => p.method === 'turn/start');
+  assert.equal(turnPacket.params.effort, 'high');
+
+  // 3. Non-Codex model (tier="chore") continues using gateway.mjs HTTP /v1/chat/completions
+  const choreReply = await tools.consult.execute({ goal: 'Summarize log', tier: 'chore' });
+  assert.equal(choreReply.transport, undefined);
+  assert.match(choreReply.text, /non-codex-http-reply/);
+  assert.equal(httpRequests.length, 1);
+  assert.equal(httpRequests[0].path, '/v1/chat/completions');
+
+  // 4. Fail-closed when app-server is stopped while Codex OAuth pool is active: ZERO HTTP leaks
+  writeFileSync(statePath, JSON.stringify({ status: 'stopped', ws_url: null, gateway_url: baseUrl }));
+  await assert.rejects(
+    () => tools.consult.execute({ goal: 'Must not leak bare HTTP', cwd: repoDir }),
+    /\[GemPT Codex Guard\] Refusing bare HTTP \/v1\/responses call/,
+  );
+  assert.equal(httpRequests.length, 1);
 });

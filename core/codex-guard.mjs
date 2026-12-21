@@ -7,6 +7,8 @@ import { atomicJson } from './state.mjs';
 export const DEFAULT_CODEX_GUARD = Object.freeze({
   enabled: true,
   auto_switch_work_split: true,
+  native_app_server_passthrough: true,
+  consult_via_app_server: true,
   max_concurrency_per_account: 2,
   soft_cap_5h: 78,
   soft_cap_7d: 85,
@@ -23,14 +25,27 @@ function clampInt(value, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(n)));
 }
 
+function parseEnvBool(rawValue) {
+  const clean = String(rawValue ?? '').trim().toLowerCase();
+  if (clean === '0' || clean === 'false' || clean === 'off') return false;
+  if (clean === '1' || clean === 'true' || clean === 'on') return true;
+  return null;
+}
+
 export function getCodexGuardConfig(cfg, env = process.env) {
-  const envToggle = String(env?.GEMPT_CODEX_GUARD ?? '').trim().toLowerCase();
+  const envToggle = parseEnvBool(env?.GEMPT_CODEX_GUARD);
   const raw = cfg?.routing_policy?.codex_guard && typeof cfg.routing_policy.codex_guard === 'object'
     ? cfg.routing_policy.codex_guard
     : {};
-  const enabled = envToggle === '0' || envToggle === 'false' || envToggle === 'off'
-    ? false
-    : raw.enabled !== false;
+  const enabled = envToggle === false ? false : raw.enabled !== false;
+  const passthroughEnv = parseEnvBool(env?.GEMPT_CODEX_NATIVE_PASSTHROUGH);
+  const nativeAppServerPassthrough = passthroughEnv !== null
+    ? passthroughEnv
+    : raw.native_app_server_passthrough !== false;
+  const consultViaAppServerEnv = parseEnvBool(env?.GEMPT_CODEX_CONSULT_VIA_APP_SERVER);
+  const consultViaAppServer = consultViaAppServerEnv !== null
+    ? consultViaAppServerEnv
+    : raw.consult_via_app_server !== false;
   const softCap5h = clampInt(raw.soft_cap_5h, 10, 99, DEFAULT_CODEX_GUARD.soft_cap_5h);
   const softCap7d = clampInt(raw.soft_cap_7d, 10, 99, DEFAULT_CODEX_GUARD.soft_cap_7d);
   const resumeCap5h = Math.min(softCap5h, clampInt(raw.resume_cap_5h, 0, 99, Math.max(0, softCap5h - 8)));
@@ -38,6 +53,8 @@ export function getCodexGuardConfig(cfg, env = process.env) {
   return {
     enabled,
     autoSwitchWorkSplit: raw.auto_switch_work_split !== false,
+    nativeAppServerPassthrough,
+    consultViaAppServer,
     maxConcurrencyPerAccount: clampInt(raw.max_concurrency_per_account, 1, 6, DEFAULT_CODEX_GUARD.max_concurrency_per_account),
     softCap5h,
     softCap7d,

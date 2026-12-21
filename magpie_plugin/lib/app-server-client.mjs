@@ -8,6 +8,13 @@ import { openAppServerSocket } from './app-server-socket.mjs';
 
 export const UNAVAILABLE = '未检测到 Magpie 插件托管的共享 codex app-server（请先启动 Magpie 并确认 GemPT 插件已启用）。';
 export const PROVIDER = 'gempt_gateway';
+export const CODEX_CLIENT_NAME = 'codex_vscode';
+export const DEFAULT_CODEX_CLIENT_VERSION = '0.1.0';
+
+export function resolveCodexClientInfo(state) {
+  const match = /(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)/.exec(String(state?.codex_version || ''));
+  return { name: CODEX_CLIENT_NAME, version: match ? match[1] : DEFAULT_CODEX_CLIENT_VERSION };
+}
 export const TERMINAL_INTERRUPT_ERR = /not found|no active|already (?:completed|finished|interrupted|stopped|ended)|unknown turn|invalid turn/i;
 export const SANDBOX_TYPES = { 'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess' };
 const ASK_GEMINI_THRESHOLD = 'Pause only for a high-risk or destructive action that needs a decision, or a product or requirements ambiguity that the repository cannot resolve.';
@@ -151,7 +158,7 @@ export async function connectAppServer(state, onEvent = /** @type {(message: any
         || typeof state.auth_token !== 'string' || !/^[A-Za-z0-9_-]+$/.test(state.auth_token)) throw new Error('Invalid endpoint.');
     socket = await openAppServerSocket(url, state.auth_token, timeoutMs, received, disconnected);
     await request('initialize', {
-      clientInfo: { name: 'gempt', version: '2.0' }, capabilities: { experimentalApi: true },
+      clientInfo: resolveCodexClientInfo(state), capabilities: { experimentalApi: true },
     }, timeoutMs);
     send({ method: 'initialized' });
   } catch (err) {
