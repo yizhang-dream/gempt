@@ -6,16 +6,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  applyCodexDispatchGuard,
+  auditMagpieCodexHygiene,
   buildCodexSoftCapHandoffGoal,
   computeCodexWorkerCeiling,
   evaluateCodexSessionResume,
   getCodexGuardConfig,
+  inspectCodexResponseDegradation,
+  isCodexBackedModel,
   readMagpieCodexPoolState,
   resolveQuotaWorkSplit,
+  shouldDisableCodexNativeFork,
 } from '../core/codex-guard.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkCooldownGate, runCodexHealthCheck } from '../core/codex-health.mjs';
+import { callResponses } from '../magpie_plugin/lib/tools/gateway.mjs';
 import { CODEX_CLIENT_NAME, connectAppServer, resolveCodexClientInfo } from '../magpie_plugin/lib/app-server-client.mjs';
 import { createAppServerManager } from '../magpie_plugin/lib/app-server-manager.mjs';
 import { createExecutionTools } from '../magpie_plugin/lib/tools.mjs';
@@ -127,27 +133,42 @@ test('runCodexHealthCheck enforces 24h cooldown and never writes tokens to state
   const mockTransport = async (_url, req) => {
     calls += 1;
     assert.ok(req.headers.Authorization.startsWith('Bearer '));
-    if (calls === 1) {
-      return { status: 200, headers: { 'x-codex-primary-used-percent': '5', 'x-codex-secondary-used-percent': '2' }, text: 'data: {"type":"response.output_text.delta","delta":"A beep."}\n' };
+    if (calls % 2 === 1) {
+      return {
+        status: 200,
+        headers: {
+          'x-codex-primary-used-percent': '5',
+          'x-codex-secondary-used-percent': '2',
+          'x-codex-safety-buffering-enabled': 'true',
+        },
+        text: 'data: {"type":"response.created","response":{"model":"gpt-6.3-astra","top_p":1.0}}\ndata: {"type":"response.output_text.delta","delta":"A beep."}\n',
+      };
     }
     return { status: 400, headers: { 'x-codex-primary-used-percent': '10', 'x-codex-secondary-used-percent': '30' }, text: JSON.stringify({ error: { message: 'Audio input is not supported by this model.' } }) };
   };
 
-  const first = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: t0, probeTransportImpl: mockTransport });
+  // Unguarded multi-account full-pool probe must be refused unless --account or --all-accounts is supplied
+  const refused = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: t0, probeTransportImpl: mockTransport });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /anti-fingerprint guard/);
+  assert.equal(calls, 0);
+
+  const first = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, allAccounts: true, nowMs: t0, probeTransportImpl: mockTransport });
   assert.equal(first.ok, true);
   assert.equal(calls, 2);
   assert.equal(first.summary.healthy_astra, 1);
   assert.equal(first.summary.degraded_luna, 1);
   assert.match(first.recommended_pool_command, /good@example\.com/);
+  assert.match(first.recommended_pool_command, /--careful off/);
 
   // 1 hour later: must be skipped by 24h cooldown with zero network calls
-  const second = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: t0 + 3600_000, probeTransportImpl: mockTransport });
+  const second = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, allAccounts: true, nowMs: t0 + 3600_000, probeTransportImpl: mockTransport });
   assert.equal(calls, 2);
   assert.equal(second.summary.probed, 0);
   assert.equal(second.summary.skipped_cooldown, 2);
 
   // Explicit --force overrides cooldown
-  const third = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, nowMs: t0 + 3600_000, force: true, probeTransportImpl: mockTransport });
+  const third = await runCodexHealthCheck({ configPath: cfgPath, magpieConfigDir: magpieDir, allAccounts: true, nowMs: t0 + 3600_000, force: true, probeTransportImpl: mockTransport });
   assert.equal(calls, 4);
   assert.equal(third.summary.probed, 2);
 
@@ -443,4 +464,147 @@ test('Route A: gpt_ask routes codex/* through codex app-server with zero bare HT
     /\[GemPT Codex Guard\] Refusing bare HTTP \/v1\/responses call/,
   );
   assert.equal(httpRequests.length, 1);
+});
+
+test('Anti-relay hardening: strict Codex group recognition, native fork blocking in multi-account pool, and passive degradation sentinel', async (t) => {
+  const nowMs = Date.parse('2026-12-23T06:00:00Z');
+  const { magpieDir, cfgPath } = makeMagpieFixture(t, {
+    logins: [
+      { id: 'a1', agent: 'codex', user: 'acct1@example.com', plan: 'plus', on: true },
+      { id: 'a2', agent: 'codex', user: 'acct2@example.com', plan: 'plus', on: true },
+    ],
+    providers: {
+      providers: [{
+        id: 'codex',
+        routing: 'pace-drain',
+        nativeCompaction: true,
+        capCareful: false,
+        accountCaps: { 'acct1@example.com': 80, 'acct2@example.com': 80 },
+        accountConcurrency: { 'acct1@example.com': 2, 'acct2@example.com': 2 },
+        accountProxies: { 'acct1@example.com': 'http://127.0.0.1:17901', 'acct2@example.com': 'http://127.0.0.1:17902' },
+      }],
+      groups: [{
+        id: 'codex-astra-strict',
+        members: ['codex/gpt-6.3-astra'],
+        routing: 'pace-drain',
+        affinity: 'strict',
+      }],
+    },
+    quotas: {
+      'codex/acct1@example.com': { quota: { windows: [{ name: '5 hours', used: 10 }, { name: '7 days', used: 10 }] } },
+      'codex/acct2@example.com': { quota: { windows: [{ name: '5 hours', used: 79 }, { name: '7 days', used: 10 }] } },
+    },
+    affinity: {
+      'group/codex-astra-strict|thread-strict-1': { who: 'codex@acct2@example.com', model: 'gpt-6.3-astra', at: '2026-12-23T05:55:00Z' },
+    },
+  });
+  writeFileSync(join(magpieDir, 'settings.json'), JSON.stringify({ trayUsageEvery: 30 }));
+  mkdirSync(join(magpieDir, 'routing'), { recursive: true });
+  writeFileSync(join(magpieDir, 'routing', '2026-12-23.jsonl'), [
+    JSON.stringify({ provider: 'codex', session: 'sess-relayed-1', time: '2026-12-23T01:45:00+08:00', tries: [{ id: 'codex@acct1@example.com', status: 200 }], affinity: { why: 'first' } }),
+    JSON.stringify({ provider: 'codex', session: 'sess-relayed-1', time: '2026-12-23T01:46:00+08:00', tries: [{ id: 'codex@acct2@example.com', status: 200 }], affinity: { why: 'gone' } }),
+  ].join('\n') + '\n');
+
+  const cfg = {
+    magpie: { base_url: 'http://127.0.0.1:3425' },
+    routing_policy: { pairings: { neon: 'group/codex-astra-strict' } },
+  };
+
+  assert.equal(isCodexBackedModel('group/codex-astra-strict', { magpieConfigDir: magpieDir, cfg }), true);
+  assert.equal(isCodexBackedModel('group/nonexistent', { magpieConfigDir: magpieDir, cfg }), false);
+
+  const ceiling = computeCodexWorkerCeiling({ cfg, baseMaxWorkers: 6, magpieConfigDir: magpieDir, model: 'group/codex-astra-strict', nowMs });
+  assert.equal(ceiling.applied, true);
+  assert.equal(ceiling.maxActiveWorkers, 2);
+
+  const resumeStrict = evaluateCodexSessionResume({
+    threadId: 'thread-strict-1',
+    cfg,
+    magpieConfigDir: magpieDir,
+    model: 'group/codex-astra-strict',
+    nowMs,
+  });
+  assert.equal(resumeStrict.allowResume, false);
+  assert.equal(resumeStrict.reason, 'codex_account_soft_cap');
+  assert.equal(resumeStrict.account, 'acct2@example.com');
+
+  assert.equal(shouldDisableCodexNativeFork({ cfg, magpieConfigDir: magpieDir, model: 'group/codex-astra-strict', nowMs }), true);
+  const forkGuard = applyCodexDispatchGuard({
+    args: { goal: 'Continue', model: 'group/codex-astra-strict' },
+    candidate: { session_id: 'exec-1' },
+    forkOnly: true,
+    resume: false,
+    sessionId: 'exec-2',
+    prior: { session_id: 'exec-1', codex_thread_id: 'thread-ok' },
+    target: { model: 'group/codex-astra-strict', cli: 'codex' },
+    cfg,
+    magpieConfigDir: magpieDir,
+    env: process.env,
+    nativeSessionIdFn: (p) => p?.codex_thread_id || null,
+    runErrorFn: (msg) => new Error(msg),
+    nextSessionIdFn: () => 'exec-next',
+  });
+  assert.equal(forkGuard.rejectCandidate, true);
+  assert.equal(forkGuard.disableNativeFork, true);
+
+  const cleanDeg = inspectCodexResponseDegradation({
+    requestedModel: 'codex/gpt-6.3-astra',
+    servedModel: 'gpt-6.3-astra',
+    topP: 1.0,
+    headers: { 'x-codex-primary-used-percent': '12', 'x-codex-safety-buffering-enabled': 'true' },
+  });
+  assert.equal(cleanDeg.degraded, false);
+
+  const topPDeg = inspectCodexResponseDegradation({
+    requestedModel: 'group/codex-astra-strict',
+    servedModel: 'gpt-6.3-astra',
+    topP: 0.98,
+    headers: { 'x-codex-primary-used-percent': '12' },
+  });
+  assert.equal(topPDeg.degraded, true);
+  assert.deepEqual(topPDeg.signals, ['top_p_0.98', 'missing_safety_buffering_header']);
+
+  const hygiene = auditMagpieCodexHygiene({ magpieConfigDir: magpieDir, cfg });
+  assert.equal(hygiene.available, true);
+  assert.equal(hygiene.checks.strict_group_present, true);
+  assert.equal(hygiene.checks.relay_count, 1);
+  assert.equal(hygiene.checks.tray_usage_every_min, 30);
+
+  let probeCalled = 0;
+  const passiveReport = await runCodexHealthCheck({
+    configPath: cfgPath,
+    magpieConfigDir: magpieDir,
+    passive: true,
+    nowMs,
+    probeTransportImpl: async () => { probeCalled += 1; throw new Error('must not probe'); },
+  });
+  assert.equal(passiveReport.ok, true);
+  assert.equal(passiveReport.mode, 'passive');
+  assert.equal(probeCalled, 0);
+  assert.equal(passiveReport.summary.recent_relays, 1);
+
+  const mockServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-codex-primary-used-percent': '15',
+    });
+    res.end(JSON.stringify({
+      id: 'resp-deg-1',
+      status: 'completed',
+      model: 'gpt-6.3-astra',
+      top_p: 0.98,
+      output_text: 'silent downgrade reply',
+    }));
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise((resolve) => mockServer.close(resolve)); });
+  const resp = await callResponses({
+    baseUrl: `http://127.0.0.1:${mockServer.address().port}`,
+    apiKey: 'test',
+    model: 'codex/gpt-6.3-astra',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.match(resp.warning, /Codex Passive Sentinel/);
+  assert.equal(resp.degradation?.degraded, true);
+  assert.ok(resp.degradation?.signals.includes('top_p_0.98'));
 });

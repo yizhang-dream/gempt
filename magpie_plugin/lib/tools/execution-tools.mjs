@@ -26,7 +26,7 @@ import {
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
 import { assertCuaDispatchAllowed } from '../../../core/cua.mjs';
-import { getCodexGuardConfig, isCodexModel, readMagpieCodexPoolState } from '../../../core/codex-guard.mjs';
+import { getCodexGuardConfig, isCodexBackedModel, readMagpieCodexPoolState } from '../../../core/codex-guard.mjs';
 import {
   TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
   pickSubscriptionPlan, probeMagpie, readJsonSafe, readState, resolveConfigPath,
@@ -279,7 +279,7 @@ export function createExecutionTools({
           : CONSULT_SYSTEM_PROMPT;
         const guardCfg = getCodexGuardConfig(runtime.cfg, env);
         const callConsultCandidate = async ({ model: targetModel, messages: callMessages, instructions: callInstructions, cacheKey: callCacheKey, signal: callSignal }) => {
-          if (isCodexModel(targetModel) && guardCfg.consultViaAppServer) {
+          if (isCodexBackedModel(targetModel, { magpieConfigDir: resolvedMagpieDir, cfg: runtime.cfg, env }) && guardCfg.consultViaAppServer) {
             const availability = probeConsultAppServer({
               configPath: runtime.configPath,
               baseUrl: runtime.baseUrl,

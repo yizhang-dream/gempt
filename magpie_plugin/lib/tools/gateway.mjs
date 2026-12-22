@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { inspectCodexResponseDegradation } from '../../../core/codex-guard.mjs';
 import { scheduleTimeout } from '../../../core/timeout.mjs';
 
 const MAX_GATEWAY_RESPONSE_BYTES = 128 * 1024 * 1024;
@@ -80,7 +81,7 @@ function postGatewayJson(url, { apiKey = '', payload = {}, timeoutSec = null, si
             finish(new Error(`Unexpected JSON payload from ${url}`));
             return;
           }
-          finish(null, data);
+          finish(null, { data, headers: res.headers || {} });
         } catch (err) {
           finish(new Error(`Magpie returned non-JSON from ${url}: ${err.message}`));
         }
@@ -152,21 +153,34 @@ export async function callResponses({ cacheKey, baseUrl, apiKey, model, messages
   if (String(instructions || '').trim()) payload.instructions = String(instructions).trim();
   if (reasoningEffort && reasoningEffort !== 'none') payload.reasoning = { effort: reasoningEffort };
 
-  let data;
+  let resp;
   try {
-    data = await postGatewayJson(url, { apiKey, timeoutSec, signal,
+    resp = await postGatewayJson(url, { apiKey, timeoutSec, signal,
       payload: cacheKey ? { ...payload, prompt_cache_key: cacheKey } : payload });
   } catch (err) {
     if (!cacheKey || ![400, 422].includes(err.statusCode) || !/prompt_cache_key/i.test(err.message)) throw err;
-    data = await postGatewayJson(url, { apiKey, payload, timeoutSec, signal });
+    resp = await postGatewayJson(url, { apiKey, payload, timeoutSec, signal });
   }
+  const { data, headers: resHeaders } = resp;
   if (data.error) {
     throw new Error(`Model error from ${model}: ${typeof data.error === 'string' ? data.error : JSON.stringify(data.error)}`);
   }
   const text = extractResponsesText(data);
   const usage = data.usage || {};
-  const warning = data.status === 'incomplete'
-    ? `Model output incomplete (${data.incomplete_details?.reason || 'upstream output limit'}).` : null;
+  const deg = inspectCodexResponseDegradation({
+    requestedModel: model,
+    servedModel: String(data.model || model),
+    topP: data.top_p,
+    headers: resHeaders,
+  });
+  const warnings = [];
+  if (data.status === 'incomplete') {
+    warnings.push(`Model output incomplete (${data.incomplete_details?.reason || 'upstream output limit'}).`);
+  }
+  if (deg.degraded) {
+    warnings.push(`[Codex Passive Sentinel] Possible silent downgrade to luna detected (${deg.signals.join(', ')}).`);
+  }
+  const warning = warnings.length ? warnings.join(' ') : null;
   if (!text && !warning) {
     const rTokens = usage?.output_tokens_details?.reasoning_tokens;
     throw new Error(`Empty output from '${model}' on /v1/responses (status=${data.status}, reasoning_tokens=${rTokens ?? '-'}). Try increasing max_output_tokens.`);
@@ -177,6 +191,7 @@ export async function callResponses({ cacheKey, baseUrl, apiKey, model, messages
     servedModel: String(data.model || model),
     usage,
     responseId: data.id || '',
+    ...(deg.degraded ? { degradation: deg } : {}),
   };
 }
 
@@ -189,9 +204,9 @@ export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffo
   if (maxOutputTokens != null) payload.max_tokens = maxOutputTokens;
   if (reasoningEffort && reasoningEffort !== 'none') payload.reasoning_effort = reasoningEffort;
 
-  let data;
+  let resp;
   try {
-    data = await postGatewayJson(url, { apiKey, payload, timeoutSec, signal });
+    resp = await postGatewayJson(url, { apiKey, payload, timeoutSec, signal });
   } catch (err) {
     const roleError = /\b(?:user|roles?|messages?)\b/i.test(err.message)
       && /\b(?:alternat(?:e|ing|ion)|consecutive|in a row|back.to.back)\b/i.test(err.message);
@@ -200,8 +215,9 @@ export async function callChat({ baseUrl, apiKey, model, messages, reasoningEffo
     const count = end < 0 ? messages.length : end;
     const merged = { role: 'user', content: messages.slice(0, count).map((m) => m.content).join('\n\n') };
     const retry = [...fullMessages.slice(0, fullMessages.length - messages.length), merged, ...messages.slice(count)];
-    data = await postGatewayJson(url, { apiKey, payload: { ...payload, messages: retry }, timeoutSec, signal });
+    resp = await postGatewayJson(url, { apiKey, payload: { ...payload, messages: retry }, timeoutSec, signal });
   }
+  const { data } = resp;
   if (data.error) {
     throw new Error(`Model error from ${model}: ${typeof data.error === 'string' ? data.error : JSON.stringify(data.error)}`);
   }

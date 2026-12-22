@@ -4,15 +4,30 @@ import https from 'node:https';
 import { dirname, join } from 'node:path';
 import tls from 'node:tls';
 import { readJsonSafe, resolveConfigPath, resolveMagpieConfigDir } from './config.mjs';
-import { getCodexGuardConfig, readMagpieCodexPoolState } from './codex-guard.mjs';
+import {
+  auditMagpieCodexHygiene,
+  getCodexGuardConfig,
+  inspectCodexResponseDegradation,
+  readMagpieCodexPoolState,
+} from './codex-guard.mjs';
 import { atomicJson } from './state.mjs';
 
 const CODEX_RESPONSES_URL = 'https://chatgpt.com/backend-api/codex/responses';
 const DEFAULT_PROBE_MODEL = 'gpt-6.3-astra';
 const DEFAULT_COOLDOWN_HOURS = 24;
-const AUDIO_UNSUPPORTED_RE = /audio input is not supported by this model/i;
+const PROBE_PROMPTS = [
+  ['Briefly describe what you hear in this audio clip in 10 words.', 'Describe this audio clip.'],
+  ['Identify the sound in this short clip in one short sentence.', 'What sound is in this clip?'],
+  ['State concisely what plays in this brief audio sample.', 'Summarize what you hear in the audio.'],
+  ['Give a brief plain description of the attached audio clip.', 'What does this audio clip contain?'],
+];
 
-export function buildProbeToneWavBase64({ durationSec = 0.3, sampleRate = 16000, freqHz = 440 } = {}) {
+export function buildProbeToneWavBase64({
+  durationSec = 0.25 + Math.random() * 0.16,
+  sampleRate = 16000,
+  freqHz = Math.round(380 + Math.random() * 240),
+  amplitude = Math.round(9000 + Math.random() * 5000),
+} = {}) {
   const numSamples = Math.max(160, Math.round(durationSec * sampleRate));
   const dataSize = numSamples * 2;
   const buf = Buffer.alloc(44 + dataSize);
@@ -30,7 +45,7 @@ export function buildProbeToneWavBase64({ durationSec = 0.3, sampleRate = 16000,
   buf.write('data', 36);
   buf.writeUInt32LE(dataSize, 40);
   for (let i = 0; i < numSamples; i += 1) {
-    const sample = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 12000);
+    const sample = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * amplitude);
     buf.writeInt16LE(sample, 44 + i * 2);
   }
   return buf.toString('base64');
@@ -219,15 +234,20 @@ function postJsonViaProxy(targetUrl, { headers, body, proxyUrl, timeoutMs = 30_0
 function parseSseText(text) {
   const out = [];
   const models = new Set();
+  let topP = null;
   for (const line of String(text || '').split('\n')) {
     if (!line.startsWith('data:')) continue;
     try {
       const d = JSON.parse(line.slice(5).trim());
       if (d?.response?.model) models.add(d.response.model);
+      if (d?.response?.top_p !== undefined && d?.response?.top_p !== null) {
+        const parsedTopP = Number(d.response.top_p);
+        if (Number.isFinite(parsedTopP)) topP = parsedTopP;
+      }
       if (d?.type === 'response.output_text.delta' && d?.delta) out.push(d.delta);
     } catch { /* ignore */ }
   }
-  return { models: [...models], reply: out.join('').slice(0, 120) };
+  return { models: [...models], topP, reply: out.join('').slice(0, 120) };
 }
 
 function extractErrorMessage(text) {
@@ -245,6 +265,8 @@ export async function runCodexHealthCheck({
   env = process.env,
   accountFilter = '',
   force = false,
+  passive = false,
+  allAccounts = false,
   cooldownHours,
   proxyUrl = '',
   model = DEFAULT_PROBE_MODEL,
@@ -273,6 +295,62 @@ export async function runCodexHealthCheck({
     };
   }
 
+  const filterLower = String(accountFilter || '').trim().toLowerCase();
+  const targets = pool.accounts.filter((acct) => !filterLower || acct.email.toLowerCase().includes(filterLower));
+
+  if (passive) {
+    const hygiene = auditMagpieCodexHygiene({ magpieConfigDir: resolvedMagpieDir, env, cfg });
+    const results = targets.map((acct) => {
+      const cached = stateAccounts[acct.email] || null;
+      return {
+        email: acct.email,
+        active_in_magpie: acct.active,
+        used_5h: acct.used5h,
+        used_7d: acct.used7d,
+        skipped: true,
+        skip_reason: 'passive_mode',
+        verdict: cached?.verdict || 'unprobed',
+        http_status: cached?.http_status ?? null,
+        top_p: cached?.top_p ?? null,
+        safety_buffering: cached?.safety_buffering ?? null,
+        signals: Array.isArray(cached?.signals) ? cached.signals : [],
+        last_checked_at: cached?.last_checked_at || null,
+        error: cached?.error || null,
+      };
+    });
+    return {
+      ok: true,
+      mode: 'passive',
+      checked_at: new Date(nowMs).toISOString(),
+      model,
+      cooldown_hours: effectiveCooldownHours,
+      forced: false,
+      state_path: statePath,
+      hygiene,
+      summary: {
+        total: results.length,
+        probed: 0,
+        skipped_cooldown: results.length,
+        healthy_astra: results.filter((r) => r.verdict === 'healthy_astra').length,
+        degraded_luna: results.filter((r) => r.verdict === 'degraded_luna').length,
+        hygiene_warnings: hygiene.warnings.length,
+        recent_relays: hygiene.checks.relay_count,
+      },
+      recommended_pool_command: null,
+      results,
+    };
+  }
+
+  if (targets.length > 1 && !filterLower && !allAccounts) {
+    return {
+      ok: false,
+      error: `Refusing unguarded full-pool audio probe across ${targets.length} accounts (anti-fingerprint guard). Pass --account <email> for a single-account spot check, --passive for zero-probe hygiene/sentinel audit, or --all-accounts to explicitly probe every account.`,
+      cooldown_hours: effectiveCooldownHours,
+      state_path: statePath,
+      results: [],
+    };
+  }
+
   let loginsDoc = [];
   try {
     const raw = JSON.parse(readFileSync(join(resolvedMagpieDir, 'logins.json'), 'utf8'));
@@ -287,13 +365,10 @@ export async function runCodexHealthCheck({
   }
   const accountProxies = readMagpieAccountProxies(resolvedMagpieDir);
   const fallbackProxy = String(proxyUrl || env?.HTTPS_PROXY || env?.https_proxy || accountProxies.get('__default__') || 'http://127.0.0.1:7899').trim();
-  const wavB64 = buildProbeToneWavBase64();
-  const filterLower = String(accountFilter || '').trim().toLowerCase();
-
-  const targets = pool.accounts.filter((acct) => !filterLower || acct.email.toLowerCase().includes(filterLower));
   const results = [];
 
-  for (const acct of targets) {
+  for (let idx = 0; idx < targets.length; idx += 1) {
+    const acct = targets[idx];
     const cached = stateAccounts[acct.email] || null;
     const gate = checkCooldownGate(cached, { cooldownHours: effectiveCooldownHours, force, nowMs });
     if (!gate.allowed) {
@@ -307,6 +382,9 @@ export async function runCodexHealthCheck({
         next_allowed_at: gate.nextAllowedAt,
         verdict: cached?.verdict || 'unknown',
         http_status: cached?.http_status ?? null,
+        top_p: cached?.top_p ?? null,
+        safety_buffering: cached?.safety_buffering ?? null,
+        signals: Array.isArray(cached?.signals) ? cached.signals : [],
         last_checked_at: cached?.last_checked_at || null,
         error: cached?.error || null,
       });
@@ -337,15 +415,17 @@ export async function runCodexHealthCheck({
       continue;
     }
 
+    const wavB64 = buildProbeToneWavBase64();
+    const [instructions, userText] = PROBE_PROMPTS[(idx + Math.floor(Math.random() * PROBE_PROMPTS.length)) % PROBE_PROMPTS.length];
     const payload = {
       model,
       store: false,
       stream: true,
-      instructions: 'Briefly describe what you hear in this audio clip in 10 words.',
+      instructions,
       input: [{
         role: 'user',
         content: [
-          { type: 'input_text', text: 'Describe this audio clip.' },
+          { type: 'input_text', text: userText },
           { type: 'input_audio', audio_url: `data:audio/wav;base64,${wavB64}` },
         ],
       }],
@@ -369,16 +449,28 @@ export async function runCodexHealthCheck({
       let verdict = 'error';
       let error = null;
       let reply = '';
+      let sse = { models: [], topP: null, reply: '' };
       if (res.status === 200) {
-        const sse = parseSseText(res.text);
-        verdict = 'healthy_astra';
+        sse = parseSseText(res.text);
         reply = sse.reply;
       } else if (res.status === 429) {
         verdict = 'rate_limited';
         error = extractErrorMessage(res.text);
       } else {
         error = extractErrorMessage(res.text);
-        verdict = AUDIO_UNSUPPORTED_RE.test(error) ? 'degraded_luna' : 'http_error';
+      }
+      const deg = inspectCodexResponseDegradation({
+        requestedModel: model,
+        servedModel: sse.models[0] || model,
+        topP: sse.topP,
+        headers: res.headers,
+        errorText: error || '',
+      });
+      if (res.status === 200) {
+        verdict = deg.degraded ? 'degraded_luna' : 'healthy_astra';
+        if (deg.degraded) error = `Passive degradation signal(s): ${deg.signals.join(', ')}`;
+      } else if (res.status !== 429) {
+        verdict = deg.degraded ? 'degraded_luna' : 'http_error';
       }
       const checkedAt = new Date(nowMs).toISOString();
       const entry = {
@@ -389,6 +481,9 @@ export async function runCodexHealthCheck({
         skipped: false,
         verdict,
         http_status: res.status,
+        top_p: deg.top_p,
+        safety_buffering: deg.safety_buffering,
+        signals: deg.signals,
         proxy: effectiveProxy || 'direct',
         cf_ray: res.headers?.['cf-ray'] || null,
         reply: reply || null,
@@ -401,6 +496,9 @@ export async function runCodexHealthCheck({
         http_status: res.status,
         used_5h: entry.used_5h,
         used_7d: entry.used_7d,
+        top_p: deg.top_p,
+        safety_buffering: deg.safety_buffering,
+        signals: deg.signals,
         error,
       };
       results.push(entry);
@@ -424,11 +522,12 @@ export async function runCodexHealthCheck({
   const healthyEmails = results.filter((r) => r.verdict === 'healthy_astra').map((r) => r.email);
   const degradedEmails = results.filter((r) => r.verdict === 'degraded_luna').map((r) => r.email);
   const recommendedPoolCmd = healthyEmails.length
-    ? `magpie provider pool codex --accounts ${healthyEmails.join(',')} --for 48h --cap 80 --stop on --careful on`
+    ? `magpie provider pool codex --accounts ${healthyEmails.join(',')} --for 48h --cap 80 --stop on --careful off`
     : null;
 
   return {
     ok: true,
+    mode: 'active',
     checked_at: new Date(nowMs).toISOString(),
     model,
     cooldown_hours: effectiveCooldownHours,
@@ -448,17 +547,36 @@ export async function runCodexHealthCheck({
 
 export function formatCodexHealthReport(report) {
   if (!report.ok) return `Codex health check failed: ${report.error}`;
+  const isPassive = report.mode === 'passive';
   const lines = [
-    `Codex Health Check (model=${report.model}, cooldown=${report.cooldown_hours}h${report.forced ? ', --force' : ''})`,
-    `Summary: total=${report.summary.total}, probed=${report.summary.probed}, cooldown_skipped=${report.summary.skipped_cooldown}, healthy=${report.summary.healthy_astra}, degraded=${report.summary.degraded_luna}`,
+    isPassive
+      ? `Codex Passive Hygiene & Sentinel Audit (model=${report.model}, zero network probes)`
+      : `Codex Health Check (model=${report.model}, cooldown=${report.cooldown_hours}h${report.forced ? ', --force' : ''})`,
+    `Summary: total=${report.summary.total}, probed=${report.summary.probed}, cooldown_skipped=${report.summary.skipped_cooldown}, healthy=${report.summary.healthy_astra}, degraded=${report.summary.degraded_luna}${isPassive ? `, warnings=${report.summary.hygiene_warnings}, recent_relays=${report.summary.recent_relays}` : ''}`,
     '',
   ];
+  if (isPassive && report.hygiene?.available) {
+    const c = report.hygiene.checks;
+    lines.push(
+      `Gateway Hygiene: strict_groups=[${c.strict_group_ids.join(', ') || 'NONE'}] | routing=${c.provider_routing} | nativeCompaction=${c.native_compaction} | capCareful=${c.cap_careful} | trayUsageEvery=${c.tray_usage_every_min}m | proxies=${c.unique_proxy_count}/${c.account_proxy_count} unique | recent_relays=${c.relay_count}`,
+    );
+    for (const w of report.hygiene.warnings) {
+      lines.push(`  [WARN] ${w}`);
+    }
+    if (c.relay_sessions.length) {
+      for (const rel of c.relay_sessions.slice(0, 5)) {
+        lines.push(`  [RELAY] session=${rel.session.slice(0, 24)} accounts=${rel.accounts.join(' -> ')} why=${rel.lastWhy || '?'}`);
+      }
+    }
+    lines.push('');
+  }
   for (const r of report.results) {
+    const sigNote = Array.isArray(r.signals) && r.signals.length ? ` signals=[${r.signals.join(',')}]` : '';
     const tag = r.skipped
-      ? `CACHED(${r.verdict}, next=${r.next_allowed_at})`
+      ? (isPassive ? `STATE(${r.verdict}${r.last_checked_at ? `, at=${r.last_checked_at}` : ''})` : `CACHED(${r.verdict}, next=${r.next_allowed_at})`)
       : `${r.verdict} (HTTP ${r.http_status ?? 'err'})`;
     const quota = `5h=${r.used_5h ?? '?'}% 7d=${r.used_7d ?? '?'}%`;
-    lines.push(`- ${r.email} | pool=${r.active_in_magpie ? 'on' : 'off'} | ${quota} | ${tag}${r.error ? ` | ${r.error}` : ''}`);
+    lines.push(`- ${r.email} | pool=${r.active_in_magpie ? 'on' : 'off'} | ${quota} | ${tag}${sigNote}${r.error ? ` | ${r.error}` : ''}`);
   }
   if (report.recommended_pool_command) {
     lines.push('', `Suggested Magpie pool command:\n  ${report.recommended_pool_command}`);

@@ -2,6 +2,8 @@ import { pidAlive } from '../../magpie_plugin/lib/app-server-process.mjs';
 import {
   connectAppServer, readAppServerState, readServerTurn, terminalTurn, TERMINAL_INTERRUPT_ERR, textInput, UNAVAILABLE,
 } from '../../magpie_plugin/lib/app-server-client.mjs';
+import { shouldDisableCodexNativeFork } from '../codex-guard.mjs';
+import { readJsonSafe } from '../config.mjs';
 import { detectCodexBinary } from './codex-binary.mjs';
 
 const threadOf = (r) => r.codex_thread_id || r.thread_id || r.progress?.thread_id || r.native_session_id;
@@ -165,6 +167,14 @@ export const codexRunner = {
 
   async runTurn(ctx) {
     const { runAppServer } = await import('../../magpie_plugin/lib/app-server-run.mjs');
+    let nativeFork = ctx.nativeFork;
+    if (nativeFork) {
+      const cfg = ctx.configPath ? (readJsonSafe(ctx.configPath) || {}) : {};
+      if (shouldDisableCodexNativeFork({ cfg, env: ctx.env, model: ctx.model, cli: 'codex' })) {
+        nativeFork = null;
+        await ctx.onForkMode?.('summary_fallback');
+      }
+    }
     return runAppServer({
       configPath: ctx.configPath,
       env: ctx.env,
@@ -180,7 +190,7 @@ export const codexRunner = {
       requireExactSandbox: ctx.requireExactSandbox,
       approvalPolicy: ctx.approvalPolicy,
       threadId: ctx.threadId,
-      nativeFork: ctx.nativeFork,
+      nativeFork,
       useBoardMcp: ctx.useBoardMcp,
       cua: Boolean(ctx.cua),
       extraMcpServers: ctx.extraMcpServers,
