@@ -9,6 +9,8 @@ export const DEFAULT_CODEX_GUARD = Object.freeze({
   auto_switch_work_split: true,
   native_app_server_passthrough: true,
   consult_via_app_server: true,
+  block_codex_consult: true,
+  require_codex_cli_for_pool: true,
   disable_native_fork_in_pool: true,
   passive_sentinel: true,
   max_concurrency_per_account: 2,
@@ -48,6 +50,14 @@ export function getCodexGuardConfig(cfg, env = process.env) {
   const consultViaAppServer = consultViaAppServerEnv !== null
     ? consultViaAppServerEnv
     : raw.consult_via_app_server !== false;
+  const blockCodexConsultEnv = parseEnvBool(env?.GEMPT_CODEX_BLOCK_CONSULT);
+  const blockCodexConsult = blockCodexConsultEnv !== null
+    ? blockCodexConsultEnv
+    : raw.block_codex_consult !== false;
+  const requireCodexCliEnv = parseEnvBool(env?.GEMPT_CODEX_REQUIRE_CLI);
+  const requireCodexCliForPool = requireCodexCliEnv !== null
+    ? requireCodexCliEnv
+    : raw.require_codex_cli_for_pool !== false;
   const disableForkEnv = parseEnvBool(env?.GEMPT_CODEX_DISABLE_NATIVE_FORK);
   const disableNativeForkInPool = disableForkEnv !== null
     ? disableForkEnv
@@ -65,6 +75,8 @@ export function getCodexGuardConfig(cfg, env = process.env) {
     autoSwitchWorkSplit: raw.auto_switch_work_split !== false,
     nativeAppServerPassthrough,
     consultViaAppServer,
+    blockCodexConsult,
+    requireCodexCliForPool,
     disableNativeForkInPool,
     passiveSentinel,
     maxConcurrencyPerAccount: clampInt(raw.max_concurrency_per_account, 1, 6, DEFAULT_CODEX_GUARD.max_concurrency_per_account),
@@ -840,4 +852,31 @@ export function auditMagpieCodexHygiene({
   }
 
   return { available: true, magpieConfigDir: dir, cfgModelCodex: isCodexTargetConfig(cfg, { magpieConfigDir: dir, env }), warnings, checks };
+}
+
+export function checkCodexConsultAllowed({
+  models = [],
+  cfg = {},
+  baseUrl = '',
+  magpieConfigDir,
+  env = process.env,
+} = /** @type {Record<string, any>} */ ({})) {
+  const guardCfg = getCodexGuardConfig(cfg, env);
+  if (!guardCfg.enabled || !guardCfg.blockCodexConsult) return { allowed: true };
+  const list = Array.isArray(models) ? models.filter((m) => typeof m === 'string' && m.trim()) : [];
+  const blockedModel = list.find((m) => isCodexBackedModel(m, { magpieConfigDir, cfg, env }));
+  if (!blockedModel) return { allowed: true };
+  const explicitBlock = cfg?.routing_policy?.codex_guard?.block_codex_consult === true
+    || parseEnvBool(env?.GEMPT_CODEX_BLOCK_CONSULT) === true;
+  if (!explicitBlock && !readMagpieCodexPoolState({ magpieConfigDir, baseUrl, cfg, env }).available) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    code: 'ERR_GEMPT_CODEX_CONSULT_BLOCKED',
+    model: blockedModel,
+    error: `[GemPT Codex Guard] gpt_ask is disabled for Codex-backed model '${blockedModel}' `
+      + '(one-shot ephemeral threads hurt prompt cache and strip Codex tools). '
+      + 'Use gpt_run(access="inspect", workspace="inherit") instead, or use gpt_ask only with non-Codex models (e.g. tier="chore").',
+  };
 }

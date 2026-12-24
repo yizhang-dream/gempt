@@ -26,7 +26,7 @@ import {
   isPairingModelId, workSplitBypass,
 } from '../../../core/config.mjs';
 import { assertCuaDispatchAllowed } from '../../../core/cua.mjs';
-import { getCodexGuardConfig, isCodexBackedModel, readMagpieCodexPoolState } from '../../../core/codex-guard.mjs';
+import { checkCodexConsultAllowed, getCodexGuardConfig, isCodexBackedModel, readMagpieCodexPoolState } from '../../../core/codex-guard.mjs';
 import {
   TIER_ORDER, VALID_SANDBOXES, WORKLOAD, defaultGatewayFromEnv, explicitTitle, normalizeTitle,
   pickSubscriptionPlan, probeMagpie, readJsonSafe, readState, resolveConfigPath,
@@ -278,7 +278,20 @@ export function createExecutionTools({
           ? 'Be concise, faithful to exact facts, and omit conversational filler.'
           : CONSULT_SYSTEM_PROMPT;
         const guardCfg = getCodexGuardConfig(runtime.cfg, env);
+        const enforceCodexConsultGuard = (candidateModels) => {
+          const check = checkCodexConsultAllowed({
+            models: candidateModels,
+            cfg: runtime.cfg,
+            baseUrl: runtime.baseUrl,
+            magpieConfigDir: resolvedMagpieDir,
+            env,
+          });
+          if (!check.allowed) {
+            throw Object.assign(new Error(check.error), { code: check.code });
+          }
+        };
         const callConsultCandidate = async ({ model: targetModel, messages: callMessages, instructions: callInstructions, cacheKey: callCacheKey, signal: callSignal }) => {
+          enforceCodexConsultGuard([targetModel]);
           if (isCodexBackedModel(targetModel, { magpieConfigDir: resolvedMagpieDir, cfg: runtime.cfg, env }) && guardCfg.consultViaAppServer) {
             const availability = probeConsultAppServer({
               configPath: runtime.configPath,
@@ -345,6 +358,7 @@ export function createExecutionTools({
             });
           }
 
+          enforceCodexConsultGuard(selected.models);
           const t0 = Date.now();
           const multiResult = await runMultiModelConsultation({
             mode: consultMode,
@@ -471,6 +485,7 @@ export function createExecutionTools({
         }
 
         const rawCandidates = [resolved.model, ...(resolved.fallbackModels || [])].filter(Boolean);
+        enforceCodexConsultGuard([resolved.model]);
         const primaryModel = rawCandidates[0] || resolved.model;
         const pinnedModel = resolved.tier === 'explicit';
         const primarySnap = !pinnedModel && sharedBreaker.isOpen(modelBreakerKey(primaryModel))
@@ -820,7 +835,7 @@ export function createExecutionTools({
           });
           let chosen = null;
           for (const fb of fallbacks) {
-            const probe = execRunner(requestedCli, fb, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun });
+            const probe = execRunner(requestedCli, fb, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun, magpieConfigDir: resolvedMagpieDir });
             if (probe.ok) {
               chosen = { model: fb, runner: probe };
               break;
@@ -829,7 +844,7 @@ export function createExecutionTools({
           if (!chosen) {
             const remainSec = Math.max(1, Math.ceil(sharedBreaker.remainingCooldownMs(modelBreakerKey(targetModel)) / 1000));
             const snap = targetSnap || sharedBreaker.snapshot(modelBreakerKey(targetModel));
-            const probeRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun });
+            const probeRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun, magpieConfigDir: resolvedMagpieDir });
             if (execRunFile) {
               try {
                 const existing = readJsonSafe(execRunFile) || {};
@@ -850,7 +865,7 @@ export function createExecutionTools({
           targetModel = chosen.model;
         }
 
-        const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun });
+        const resolvedRunner = execRunner(requestedCli, targetModel, args.access, effectiveSandbox, cfgForDetect, configPath, env, { cua: cuaEnabledForRun, magpieConfigDir: resolvedMagpieDir });
         if (!resolvedRunner.ok) {
           throw new Error(resolvedRunner.error);
         }

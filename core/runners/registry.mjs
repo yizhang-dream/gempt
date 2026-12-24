@@ -2,6 +2,7 @@ import { acpRunner } from './acp.mjs';
 import { claudeRunner } from './claude.mjs';
 import { isOpen } from './circuit-breaker.mjs';
 import { codexRunner } from './codex.mjs';
+import { getCodexGuardConfig, isCodexBackedModel, readMagpieCodexPoolState } from '../codex-guard.mjs';
 import { declarativeRunners } from './declarative.mjs';
 import { geminiRunner } from './gemini.mjs';
 import { opencodeRunner } from './opencode.mjs';
@@ -61,17 +62,18 @@ function detectRunner(runner, cfg, env, opts) {
   return { ...info, capabilities: { ...runner.capabilities, ...info.capabilities } };
 }
 
-function modelAffinity(model) {
+function modelAffinity(model, opts = /** @type {Record<string, any>} */ ({})) {
   const id = String(model || '').trim().toLowerCase();
   if (id.startsWith('codex/') || id.startsWith('openai/')) return 'codex';
+  if (id.startsWith('group/') && isCodexBackedModel(model, opts)) return 'codex';
   if (id.startsWith('claude/') || id.startsWith('anthropic/')) return 'claude';
   if (id.startsWith('gemini/') || id.startsWith('google/')) return 'gemini';
   if (id.startsWith('stepthesis/') || id.startsWith('step/')) return 'step';
   return null;
 }
 
-export function preferredRunnerForModel(model) {
-  return modelAffinity(model) || (String(model || '').trim() ? 'opencode' : 'codex');
+export function preferredRunnerForModel(model, opts = /** @type {Record<string, any>} */ ({})) {
+  return modelAffinity(model, opts) || (String(model || '').trim() ? 'opencode' : 'codex');
 }
 
 export function buildZeroCliError(detected = []) {
@@ -104,7 +106,26 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
   }
   const target = rawRequested || configuredDefault || 'auto';
 
+  const affinityOpts = { cfg, env, magpieConfigDir: opts?.magpieConfigDir };
+  const guardCfg = getCodexGuardConfig(cfg, env);
+  const hasPoolContext = Boolean(cfg?.magpie?.base_url || opts?.magpieConfigDir || env?.MAGPIE_CONFIG_DIR);
+  const requireCodexCli = Boolean(
+    hasPoolContext
+    && guardCfg.enabled
+    && guardCfg.requireCodexCliForPool
+    && isCodexBackedModel(model, affinityOpts)
+    && readMagpieCodexPoolState({ magpieConfigDir: opts?.magpieConfigDir, baseUrl: cfg?.magpie?.base_url, cfg, env }).available,
+  );
+
   if (target !== 'auto') {
+    if (requireCodexCli && target !== 'codex') {
+      return {
+        ok: false,
+        cli: null,
+        codex_cli_required: true,
+        error: `[GemPT Codex Guard] Refusing non-Codex CLI '${target}' for Codex-backed model '${model}' while Codex OAuth pool is active. Use cli='codex' (native codex app-server) or switch to a non-Codex model.`,
+      };
+    }
     const runner = getRunner(target);
     if (!runner) {
       return {
@@ -143,8 +164,8 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
     };
   }
 
-  const preferred = getRunner(preferredRunnerForModel(model));
-  const pinnedAffinity = Boolean(modelAffinity(model));
+  const preferred = getRunner(preferredRunnerForModel(model, affinityOpts));
+  const pinnedAffinity = Boolean(modelAffinity(model, affinityOpts));
   const inspect = access === 'inspect' || sandbox === 'read-only';
   const candidates = [preferred, ...ALL_RUNNERS.filter(runner => runner !== preferred && runner.id !== 'acp')];
   let first;
@@ -187,6 +208,15 @@ export function resolveRunnerId({ requested = '', model = '', access, sandbox, c
     };
   }
   selected ??= first;
+  if (requireCodexCli && selected.id !== 'codex') {
+    return {
+      ok: false,
+      cli: null,
+      codex_cli_required: true,
+      circuit_breaker_open: skippedOpen,
+      error: `[GemPT Codex Guard] Refusing non-Codex fallback CLI '${selected.id}' for Codex-backed model '${model}' while Codex OAuth pool is active. Wait for codex CLI / app-server recovery instead of falling back to '${selected.id}'.`,
+    };
+  }
   const reason = selected !== first
     ? skippedOpen ? 'circuit_breaker_fallback' : 'read_only_fallback'
     : selected.id === preferred.id ? 'model_affinity' : 'priority_fallback';

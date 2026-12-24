@@ -49,7 +49,7 @@ export const TOOLS = [
       ...qualityGateProperties,
     }, ['goal']),
   tool('gpt_ask',
-    "Use model for consult, models for other modes. tier='chore' for summaries. Autopilot: short, no files.",
+    "Non-Codex consult only (Codex: use gpt_run inspect). tier='chore' for summaries.",
     {
       goal: { type: 'string' },
       model: modelSchema,

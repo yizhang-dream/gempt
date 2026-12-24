@@ -435,12 +435,12 @@ function resolveQuotaFailoverCandidate({ baseModel, baseTier, target, cfg, share
     if (isAccountQuotaOpen && sharesSubscriptionQuotaPool(baseModel, clean)) continue;
     if (sharedBreaker.isOpen(modelBreakerKey(clean))) continue;
     if (defaultCli === 'codex' && !isCodexModelId(clean)) continue;
-    const toCli = preferredRunnerForModel(clean) || target?.cli || 'codex';
+    const toCli = preferredRunnerForModel(clean, { cfg }) || target?.cli || 'codex';
     if (defaultCli !== 'auto' && toCli !== defaultCli) continue;
     return {
       from_model: baseModel,
       to_model: clean,
-      from_cli: target?.cli || preferredRunnerForModel(baseModel) || 'codex',
+      from_cli: target?.cli || preferredRunnerForModel(baseModel, { cfg }) || 'codex',
       to_cli: toCli,
       to_tier: baseTier,
       reason: 'quota_breaker_failover',

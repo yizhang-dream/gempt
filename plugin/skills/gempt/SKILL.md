@@ -17,7 +17,7 @@ GemPT v1.0.2（Node `>= 22.13.0`）提供 `gpt_swarm`、`gpt_board`、`gpt_run`�
 
 ## 2. 工具选择、并发与分工
 
-- **只读 vs 写入**：已知 1–5 个文件只读审查用同步 `gpt_ask(file_paths)`；未知路径或跨多文件排查用 `gpt_run(access="inspect", workspace="inherit")`（禁配 `workspace="share"`）。编辑/测试用 `gpt_run(access="change", workspace="inherit")`；多路并发改同仓加 `workspace="share"`（基于 `HEAD` 检出，不含未提交改动）。四层全权将工作区审查交单个 `inspect` 老大，仅留无附件短咨询。
+- **只读 vs 写入**：Codex 模型只读审查统一用 `gpt_run(access="inspect", workspace="inherit")`（Codex OAuth 号池默认禁走 `gpt_ask`，避免一次性无工具线程浪费缓存；禁配 `workspace="share"`）；非 Codex 模型轻咨询或杂活 `tier="chore"` 用 `gpt_ask`。编辑/测试用 `gpt_run(access="change", workspace="inherit")`；多路并发改同仓加 `workspace="share"`（基于 `HEAD` 检出，不含未提交改动）。四层全权将工作区审查交单个 `inspect` 老大。
 - **控制任务**：用 `gpt_ctl`（`status`/`steer`/`interrupt`/`reply`），面板见 [打开 GemPT](sidecar://gempt/gempt_live/)。
 
 | 并发模式 | 活动上限 | `max_depth` | 派单策略 |

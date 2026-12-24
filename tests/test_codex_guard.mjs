@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import {
   applyCodexDispatchGuard,
   auditMagpieCodexHygiene,
   buildCodexSoftCapHandoffGoal,
+  checkCodexConsultAllowed,
   computeCodexWorkerCeiling,
   evaluateCodexSessionResume,
   getCodexGuardConfig,
@@ -21,6 +22,7 @@ import {
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkCooldownGate, runCodexHealthCheck } from '../core/codex-health.mjs';
+import { preferredRunnerForModel, resolveRunnerId } from '../core/runners/registry.mjs';
 import { callResponses } from '../magpie_plugin/lib/tools/gateway.mjs';
 import { CODEX_CLIENT_NAME, connectAppServer, resolveCodexClientInfo } from '../magpie_plugin/lib/app-server-client.mjs';
 import { createAppServerManager } from '../magpie_plugin/lib/app-server-manager.mjs';
@@ -407,15 +409,19 @@ test('Route A: gpt_ask routes codex/* through codex app-server with zero bare HT
   writeFileSync(join(magpieDir, 'logins.json'), JSON.stringify([
     { id: 'a1', agent: 'codex', user: 'live@example.com', plan: 'plus', on: true },
   ]));
-  writeFileSync(join(magpieDir, 'providers.json'), JSON.stringify({ providers: [{ id: 'codex' }] }));
+  writeFileSync(join(magpieDir, 'providers.json'), JSON.stringify({
+    providers: [{ id: 'codex' }],
+    groups: [{ id: 'codex-astra-strict', members: ['codex/gpt-6.3-astra'], routing: 'pace-drain', affinity: 'strict' }],
+  }));
 
   const cfgPath = join(gemptDir, 'config.json');
-  writeFileSync(cfgPath, JSON.stringify({
+  const writeConsultCfg = (guardExtra = {}) => writeFileSync(cfgPath, JSON.stringify({
     magpie: { base_url: baseUrl },
-    routing_policy: { default_tier: 'sonnet', work_split: 'balanced', auto_effort: false },
+    routing_policy: { default_tier: 'sonnet', work_split: 'balanced', auto_effort: false, codex_guard: guardExtra },
     tiers: { sonnet: { consult_model: 'codex/gpt-6.3-astra', reasoning_effort: 'high' } },
     utility: { model: 'westlake-a/deepseek-v4.1-flash', api_mode: 'chat', reasoning_effort: 'low' },
   }));
+  writeConsultCfg();
 
   const statePath = join(gemptDir, 'app-server.json');
   writeFileSync(statePath, JSON.stringify({
@@ -431,17 +437,39 @@ test('Route A: gpt_ask routes codex/* through codex app-server with zero bare HT
   const env = { ...process.env, GEMPT_CONFIG: cfgPath, GEMPT_APP_SERVER_STATE: statePath, MAGPIE_CONFIG_DIR: magpieDir };
   const tools = createExecutionTools({ configPath: cfgPath, sessionsDir, magpieConfigDir: magpieDir, env });
 
+  // 0. Plan A default (block_codex_consult=true): block Codex gpt_ask (single + group/codex-* + multi-model) with zero traffic
+  assert.equal(getCodexGuardConfig({}).blockCodexConsult, true);
+  assert.equal(getCodexGuardConfig({}).requireCodexCliForPool, true);
+  await assert.rejects(
+    () => tools.consult.execute({ goal: 'Blocked default codex consult', cwd: repoDir }),
+    (err) => err?.code === 'ERR_GEMPT_CODEX_CONSULT_BLOCKED' && /gpt_run\(access="inspect"/.test(err.message),
+  );
+  await assert.rejects(
+    () => tools.consult.execute({ goal: 'Blocked strict group review', cwd: repoDir, mode: 'codereview', models: ['group/codex-astra-strict'] }),
+    (err) => err?.code === 'ERR_GEMPT_CODEX_CONSULT_BLOCKED' && /group\/codex-astra-strict/.test(err.message),
+  );
+  assert.equal(httpRequests.length, 0);
+  assert.equal(rpcPackets.length, 0);
+
+  // 0b. Non-Codex model (tier="chore") STILL works under default Plan A
+  const choreReplyDefault = await tools.consult.execute({ goal: 'Summarize log under Plan A', tier: 'chore' });
+  assert.equal(choreReplyDefault.transport, undefined);
+  assert.match(choreReplyDefault.text, /non-codex-http-reply/);
+  assert.equal(httpRequests.length, 1);
+  assert.equal(httpRequests[0].path, '/v1/chat/completions');
+
   // 1. Direct connectAppServer sends official clientInfo
   const probeClient = await connectAppServer(JSON.parse(readFileSync(statePath, 'utf8')));
   probeClient.close();
   const initPacket = rpcPackets.find((p) => p.method === 'initialize');
   assert.deepEqual(initPacket.params.clientInfo, { name: 'codex_vscode', version: '0.177.4' });
 
-  // 2. codex/* gpt_ask routes through app-server with ZERO bare HTTP /v1/responses calls
+  // 2. Explicit opt-out (block_codex_consult=false) still routes codex/* through app-server with ZERO bare HTTP calls
+  writeConsultCfg({ block_codex_consult: false });
   const codexReply = await tools.consult.execute({ goal: 'Check architecture', cwd: repoDir });
   assert.equal(codexReply.transport, 'app-server');
   assert.match(codexReply.text, /native-app-server-consult-answer/);
-  assert.equal(httpRequests.length, 0);
+  assert.equal(httpRequests.length, 1);
   const startPacket = rpcPackets.find((p) => p.method === 'thread/start');
   assert.equal(startPacket.params.sandbox, 'read-only');
   assert.equal(startPacket.params.ephemeral, true);
@@ -450,14 +478,7 @@ test('Route A: gpt_ask routes codex/* through codex app-server with zero bare HT
   const turnPacket = rpcPackets.find((p) => p.method === 'turn/start');
   assert.equal(turnPacket.params.effort, 'high');
 
-  // 3. Non-Codex model (tier="chore") continues using gateway.mjs HTTP /v1/chat/completions
-  const choreReply = await tools.consult.execute({ goal: 'Summarize log', tier: 'chore' });
-  assert.equal(choreReply.transport, undefined);
-  assert.match(choreReply.text, /non-codex-http-reply/);
-  assert.equal(httpRequests.length, 1);
-  assert.equal(httpRequests[0].path, '/v1/chat/completions');
-
-  // 4. Fail-closed when app-server is stopped while Codex OAuth pool is active: ZERO HTTP leaks
+  // 3. Fail-closed when app-server is stopped while Codex OAuth pool is active: ZERO HTTP leaks
   writeFileSync(statePath, JSON.stringify({ status: 'stopped', ws_url: null, gateway_url: baseUrl }));
   await assert.rejects(
     () => tools.consult.execute({ goal: 'Must not leak bare HTTP', cwd: repoDir }),
@@ -607,4 +628,89 @@ test('Anti-relay hardening: strict Codex group recognition, native fork blocking
   assert.match(resp.warning, /Codex Passive Sentinel/);
   assert.equal(resp.degradation?.degraded, true);
   assert.ok(resp.degradation?.signals.includes('top_p_0.98'));
+});
+
+test('Codex group runner affinity: group/codex-* routes to codex CLI (never opencode) and refuses non-Codex CLI while OAuth pool is active', (t) => {
+  const { magpieDir } = makeMagpieFixture(t, {
+    logins: [{ id: 'a1', agent: 'codex', user: 'acct1@example.com', plan: 'plus', on: true }],
+    providers: {
+      providers: [{ id: 'codex' }],
+      groups: [
+        { id: 'codex-astra-strict', members: ['codex/gpt-6.3-astra'], routing: 'pace-drain', affinity: 'strict' },
+        { id: 'westlake-ds', members: ['westlake-a/deepseek-flash'], routing: 'order' },
+      ],
+    },
+  });
+  const cfg = { magpie: { base_url: 'http://127.0.0.1:3425' }, execution: { default_cli: 'auto' } };
+  const binBoth = mkdtempSync(join(tmpdir(), 'gempt-codex-group-both-'));
+  const binOnlyOpencode = mkdtempSync(join(tmpdir(), 'gempt-codex-group-oc-'));
+  t.after(() => {
+    rmSync(binBoth, { recursive: true, force: true });
+    rmSync(binOnlyOpencode, { recursive: true, force: true });
+  });
+  const makeBin = (dir, name) => {
+    const p = join(dir, name);
+    const body = name === 'codex'
+      ? '#!/bin/sh\necho "codex-cli 0.177.4 --listen --ws-auth --ws-token-file"\nexit 0\n'
+      : '#!/bin/sh\necho "opencode serve run --format json"\nexit 0\n';
+    writeFileSync(p, body);
+    chmodSync(p, 0o755);
+  };
+  makeBin(binBoth, 'codex');
+  makeBin(binBoth, 'opencode');
+  makeBin(binOnlyOpencode, 'opencode');
+
+  // 1. Strict Codex group resolves affinity directly to codex (not opencode)
+  assert.equal(preferredRunnerForModel('group/codex-astra-strict', { cfg, magpieConfigDir: magpieDir }), 'codex');
+  assert.equal(preferredRunnerForModel('group/westlake-ds', { cfg, magpieConfigDir: magpieDir }), 'opencode');
+
+  const autoRoute = resolveRunnerId({
+    requested: 'auto',
+    model: 'group/codex-astra-strict',
+    cfg,
+    env: { PATH: binBoth, MAGPIE_CONFIG_DIR: magpieDir },
+    opts: { magpieConfigDir: magpieDir, includeFallbackDirs: false },
+  });
+  assert.equal(autoRoute.ok, true);
+  assert.equal(autoRoute.cli, 'codex');
+  assert.equal(autoRoute.reason, 'model_affinity');
+
+  // 2. Explicit cli='opencode' on Codex-backed group is hard-blocked while OAuth pool is active
+  const explicitBlocked = resolveRunnerId({
+    requested: 'opencode',
+    model: 'group/codex-astra-strict',
+    cfg,
+    env: { PATH: binBoth, MAGPIE_CONFIG_DIR: magpieDir },
+    opts: { magpieConfigDir: magpieDir, includeFallbackDirs: false },
+  });
+  assert.equal(explicitBlocked.ok, false);
+  assert.equal(explicitBlocked.codex_cli_required, true);
+  assert.match(explicitBlocked.error, /Refusing non-Codex CLI 'opencode'/);
+
+  // 3. Auto fallback to opencode when codex is missing is hard-blocked while OAuth pool is active
+  const fallbackBlocked = resolveRunnerId({
+    requested: 'auto',
+    model: 'group/codex-astra-strict',
+    cfg,
+    env: { PATH: binOnlyOpencode, MAGPIE_CONFIG_DIR: magpieDir },
+    opts: { magpieConfigDir: magpieDir, includeFallbackDirs: false },
+  });
+  assert.equal(fallbackBlocked.ok, false);
+  assert.equal(fallbackBlocked.codex_cli_required, true);
+  assert.match(fallbackBlocked.error, /Refusing non-Codex fallback CLI 'opencode'/);
+
+  // 4. Non-Codex group still routes cleanly to opencode
+  const nonCodexRoute = resolveRunnerId({
+    requested: 'auto',
+    model: 'group/westlake-ds',
+    cfg,
+    env: { PATH: binOnlyOpencode, MAGPIE_CONFIG_DIR: magpieDir },
+    opts: { magpieConfigDir: magpieDir, includeFallbackDirs: false },
+  });
+  assert.equal(nonCodexRoute.ok, true);
+  assert.equal(nonCodexRoute.cli, 'opencode');
+
+  // 5. Direct helper checkCodexConsultAllowed blocks both codex/* and group/codex-* while allowing non-Codex
+  assert.equal(checkCodexConsultAllowed({ models: ['group/codex-astra-strict'], cfg, magpieConfigDir: magpieDir }).allowed, false);
+  assert.equal(checkCodexConsultAllowed({ models: ['group/westlake-ds'], cfg, magpieConfigDir: magpieDir }).allowed, true);
 });

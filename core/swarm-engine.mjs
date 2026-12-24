@@ -1147,7 +1147,7 @@ export async function handleSwarmAction(args = /** @type {Record<string, any>} *
       const item = models.get(id) || {
         id,
         model: id,
-        cli: preferredRunnerForModel(id),
+        cli: preferredRunnerForModel(id, { cfg, env: ctx.env, magpieConfigDir: ctx.magpieConfigDir }),
         tiers: [],
         ...(gatewayReachable ? { available: liveModels.has(id) } : {}),
       };
