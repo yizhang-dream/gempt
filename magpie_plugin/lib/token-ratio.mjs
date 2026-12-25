@@ -325,25 +325,85 @@ function precedingBytes(fd, offset, maxBytes = 4096) {
   return bytes.subarray(0, count);
 }
 
+function sampleUsageTimestampAt(fd, pos, size) {
+  const probeSize = Math.min(65536, Math.max(0, size - pos));
+  if (probeSize <= 0) return null;
+  const buf = Buffer.alloc(probeSize);
+  const count = readSync(fd, buf, 0, probeSize, pos);
+  if (count <= 0) return null;
+  const text = buf.subarray(0, count).toString('utf8');
+  const lines = text.split('\n');
+  const startIdx = pos > 0 ? 1 : 0;
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const raw = lines[i].trim();
+    if (!raw || raw[0] !== '{') continue;
+    try {
+      const obj = JSON.parse(raw);
+      const ts = parseTimestampMs(obj?.t ?? obj?.created_at ?? obj?.timestamp ?? obj?.ts);
+      if (ts !== null) return ts;
+    } catch { /* try next line */ }
+  }
+  return null;
+}
+
+function seekMonotonicUsageStart(fd, size, targetMs) {
+  const MIN_SEEK_BYTES = 2 * 1024 * 1024;
+  if (size < MIN_SEEK_BYTES) return 0;
+  const firstTs = sampleUsageTimestampAt(fd, 0, size);
+  const tailPos = Math.max(0, size - 65536);
+  const lastTs = sampleUsageTimestampAt(fd, tailPos, size);
+  // Fall back to byte 0 if timestamps are missing or non-monotonic.
+  if (firstTs === null || lastTs === null || lastTs < firstTs) return 0;
+  const safeTarget = targetMs - HOUR_MS; // 1h slack for minor out-of-order concurrent completions
+  if (firstTs >= safeTarget) return 0;
+  let lo = 0;
+  let hi = size;
+  let prevLoTs = firstTs;
+  for (let step = 0; step < 18 && hi - lo > 131072; step += 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    const midTs = sampleUsageTimestampAt(fd, mid, size);
+    if (midTs === null || midTs < prevLoTs || midTs > lastTs + HOUR_MS) return 0;
+    if (midTs < safeTarget) {
+      lo = mid;
+      prevLoTs = midTs;
+    } else {
+      hi = mid;
+    }
+  }
+  return Math.max(0, lo - 262144);
+}
+
 function readUsageRows(usageFile, cutoffMs, nowMs, byteLimit) {
   let fd;
   try {
     fd = openSync(usageFile, 'r');
     const { dev, ino, size: fileSize, mtimeNs, ctimeNs } = fstatSync(fd, { bigint: true });
     const size = Number(fileSize);
-    const start = Math.max(0, size - byteLimit);
     const dayMs = 24 * HOUR_MS;
-    const since = Math.floor(Math.min(cutoffMs, nowMs - 7 * dayMs) / dayMs) * dayMs;
+    const since = Math.floor(cutoffMs / dayMs) * dayMs;
+    const boundedStart = Math.max(0, size - byteLimit);
     let ledger = ledgers.get(usageFile);
-    if (!ledger || ledger.fingerprint !== TOKEN_RATIO_CACHE_FINGERPRINT || ledger.dev !== dev || ledger.ino !== ino ||
-        ledger.offset > size || ledger.start !== start || ledger.since > cutoffMs ||
-        (ledger.offset === size && (ledger.mtimeNs !== mtimeNs || ledger.ctimeNs !== ctimeNs)) ||
-        !ledger.anchor.equals(precedingBytes(fd, ledger.offset))) {
-      ledger = { dev, ino, start, offset: start, since, rows: [], carry: Buffer.alloc(0), fingerprint: TOKEN_RATIO_CACHE_FINGERPRINT,
-        skip: start > 0 && precedingBytes(fd, start, 1)[0] !== 10 };
-    } else if (ledger.since < since) {
-      ledger.rows = ledger.rows.filter(([ts]) => ts >= since);
-      ledger.since = since;
+    const reuseLedger = ledger
+      && ledger.fingerprint === TOKEN_RATIO_CACHE_FINGERPRINT
+      && ledger.dev === dev && ledger.ino === ino
+      && ledger.offset <= size
+      && ledger.boundedStart === boundedStart
+      && ledger.since <= cutoffMs
+      && (ledger.offset < size || (ledger.mtimeNs === mtimeNs && ledger.ctimeNs === ctimeNs))
+      && ledger.anchor.equals(precedingBytes(fd, ledger.offset));
+    if (!reuseLedger) {
+      const seekStart = boundedStart === 0 ? seekMonotonicUsageStart(fd, size, since) : boundedStart;
+      ledger = { dev, ino, start: seekStart, boundedStart, offset: seekStart, since, rows: [], carry: Buffer.alloc(0),
+        fingerprint: TOKEN_RATIO_CACHE_FINGERPRINT,
+        skip: seekStart > 0 && precedingBytes(fd, seekStart, 1)[0] !== 10 };
+    } else {
+      // Preserve up to 7 days of cached rows when switching to narrower windows (e.g. 7d -> 1h -> 7d)
+      // so warm multi-window toggles never trigger a full disk re-scan.
+      const retainSince = Math.min(since, Math.floor((nowMs - 7 * dayMs) / dayMs) * dayMs);
+      if (ledger.since < retainSince) {
+        ledger.rows = ledger.rows.filter(([ts]) => ts >= retainSince);
+        ledger.since = retainSince;
+      }
     }
     if (ledger.offset === size && ledger.mtimeNs === mtimeNs && ledger.ctimeNs === ctimeNs) {
       ledgers.delete(usageFile);
@@ -402,7 +462,7 @@ function scanMagpieUsage(magpieDir, cutoffMs, nowMs, gemini, gpt, other, maxTail
   };
   ledger.rows.forEach(collect);
   if (ledger.pending) collect(ledger.pending);
-  return { matched, truncated: ledger.start > 0 };
+  return { matched, truncated: (ledger.boundedStart ?? ledger.start) > 0 };
 }
 
 export function readTokenRatio({

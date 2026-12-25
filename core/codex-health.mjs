@@ -568,6 +568,9 @@ export function formatCodexHealthReport(report) {
         lines.push(`  [RELAY] session=${rel.session.slice(0, 24)} accounts=${rel.accounts.join(' -> ')} why=${rel.lastWhy || '?'}`);
       }
     }
+    if (Array.isArray(c.auth_failed_accounts) && c.auth_failed_accounts.length) {
+      lines.push(`  [AUTH] revoked/401 accounts: ${c.auth_failed_accounts.join(', ')}`);
+    }
     lines.push('');
   }
   for (const r of report.results) {

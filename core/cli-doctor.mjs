@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { agyInstallPaths, resolveHomeDir } from './bundle-paths.mjs';
@@ -10,8 +10,8 @@ import {
 } from './config.mjs';
 import { getCuaConfig, redactCuaConfig, resolveCuaMcpServer } from './cua.mjs';
 import {
-  compactRunsDatabase, directoryBytes, pruneCodexHomeTemps, pruneHookStateFiles,
-  pruneStaleTempDirs, pruneStepHomeCaches,
+  compactRunsDatabase, directoryBytes, isStaleLockFile as checkStaleLockFile, pruneCodexHomeSessions, pruneCodexHomeTemps,
+  pruneHookStateFiles, pruneOldRunLogs, pruneStaleTempDirs, pruneStepHomeCaches,
 } from './db-compact.mjs';
 import { formatBytes } from './cli-format.mjs';
 import { defaultGatewayFromEnv, findMagpieCli, probeMagpie, resolveExcludedTokens, resolveMagpieApiKey } from './magpie.mjs';
@@ -58,26 +58,8 @@ function sqliteBytes(dbPath) {
   return total;
 }
 
-function readLockPid(lockPath) {
-  try {
-    const raw = readFileSync(lockPath, 'utf8').trim();
-    if (!raw) return null;
-    if (/^\d+$/.test(raw)) return Number(raw);
-    const parsed = JSON.parse(raw);
-    const pid = Number(parsed?.pid);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-function isStaleLockFile(lockPath, nowMs = Date.now()) {
-  const st = statSync(lockPath, { throwIfNoEntry: false });
-  if (!st || !st.isFile()) return false;
-  const pid = readLockPid(lockPath);
-  if (pid && !pidAlive(pid)) return true;
-  if (pid && pid === process.pid) return false;
-  return nowMs - st.mtimeMs > STALE_LOCK_MS;
+export function isStaleLockFile(lockPath, nowMs = Date.now(), { isPidAlive = pidAlive, staleMs = STALE_LOCK_MS } = {}) {
+  return checkStaleLockFile(lockPath, nowMs, { isPidAlive, staleMs });
 }
 
 export function resolveLiveConsoleInfo({ configPath, magpieConfigDir, env = process.env } = {}) {
@@ -575,6 +557,7 @@ export async function runDoctor({
   check = false,
   resetCooldown = false,
   probeTimeoutMs = 1500,
+  versionProbeTimeoutMs,
   env = process.env,
   platform = process.platform,
   nodeVersion = process.versions.node,
@@ -682,10 +665,13 @@ export async function runDoctor({
   const magpieCli = findMagpieCli(configData?.magpie?.cli_path);
   const consoleInfo = resolveLiveConsoleInfo({ configPath: resolvedConfigPath, magpieConfigDir: resolvedMagpieDir, env });
 
+  const effectiveVersionTimeoutMs = Number.isFinite(Number(versionProbeTimeoutMs)) && Number(versionProbeTimeoutMs) > 0
+    ? Number(versionProbeTimeoutMs)
+    : Math.max(probeTimeoutMs, 5000);
   const [magpieProbe, consoleProbe, magpieVer] = await Promise.all([
     probeGatewayFn(baseUrl, apiKey, probeTimeoutMs, excluded, { magpieConfigDir: resolvedMagpieDir }),
     probeConsoleFn(consoleInfo.url, Math.min(probeTimeoutMs, 600)),
-    magpieCli ? probeVersionFn(magpieCli, { env, platform, timeoutMs: 1200 }) : Promise.resolve({ ok: false, version: '' }),
+    magpieCli ? probeVersionFn(magpieCli, { env, platform, timeoutMs: Math.min(effectiveVersionTimeoutMs, 3000) }) : Promise.resolve({ ok: false, version: '' }),
   ]);
   const codexAccountsCount = countMagpieCodexAccounts(resolvedMagpieDir);
   const modelCount = Array.isArray(magpieProbe?.models) ? magpieProbe.models.length : 0;
@@ -726,53 +712,64 @@ export async function runDoctor({
   const rawRunners = detectAvailableRunners(configData || {}, env);
   const configDir = dirname(resolvedConfigPath);
   const execPaths = getExecutionConfig(configData || {}).cli_paths || {};
-  const runnerResults = await Promise.all(rawRunners.map(async (info) => {
-    if (!info.available) {
-      const configuredExplicit = execPaths[info.id] || (info.id === 'codex' ? configData?.codex?.cli_path : '');
-      const isUnsupported = Boolean(info.error && (configuredExplicit || /--ws-token-file|unsupported|incompatible/i.test(info.error)));
-      return {
+  // Node/Python CLIs (gemini, pi, kimi, kilo, qoder, step) routinely take 1.5-3.5s on cold --version,
+  // especially when spawned concurrently. Use bounded concurrency (4) to avoid CPU-spike timeouts.
+  const runnerResults = new Array(rawRunners.length);
+  let runnerCursor = 0;
+  const probeRunnerWorker = async () => {
+    while (runnerCursor < rawRunners.length) {
+      const idx = runnerCursor++;
+      const info = rawRunners[idx];
+      if (!info.available) {
+        const configuredExplicit = execPaths[info.id] || (info.id === 'codex' ? configData?.codex?.cli_path : '');
+        const isUnsupported = Boolean(info.error && (configuredExplicit || /--ws-token-file|unsupported|incompatible/i.test(info.error)));
+        runnerResults[idx] = {
+          id: info.id,
+          label: info.label,
+          status: isUnsupported ? 'unsupported' : 'missing',
+          path: info.path || '',
+          version: '',
+          auth_note: isUnsupported ? (info.error || 'unsupported') : '',
+          install_hint: info.install_hint || '',
+          error: info.error || null,
+        };
+        continue;
+      }
+      const ver = await probeVersionFn(info.path, { env, platform, timeoutMs: effectiveVersionTimeoutMs });
+      if (!ver.ok && !ver.version) {
+        runnerResults[idx] = {
+          id: info.id,
+          label: info.label,
+          status: 'unsupported',
+          path: info.path,
+          version: '',
+          auth_note: ver.error || 'version probe failed',
+          install_hint: info.install_hint || '',
+          error: ver.error || 'version probe failed',
+        };
+        continue;
+      }
+      const auth = checkRunnerAuth(info.id, {
+        env,
+        home,
+        configDir,
+        magpieReachable: magpieOk,
+        magpieCodexReady: Boolean(magpieProbe?.codex_ready),
+      });
+      runnerResults[idx] = {
         id: info.id,
         label: info.label,
-        status: isUnsupported ? 'unsupported' : 'missing',
-        path: info.path || '',
-        version: '',
-        auth_note: isUnsupported ? (info.error || 'unsupported') : '',
-        install_hint: info.install_hint || '',
-        error: info.error || null,
-      };
-    }
-    const ver = await probeVersionFn(info.path, { env, platform, timeoutMs: 1500 });
-    if (!ver.ok && !ver.version) {
-      return {
-        id: info.id,
-        label: info.label,
-        status: 'unsupported',
+        status: auth.authenticated ? 'ready' : 'unauthenticated',
         path: info.path,
-        version: '',
-        auth_note: ver.error || 'version probe failed',
+        version: ver.version || '',
+        auth_note: auth.note,
+        login_hint: auth.loginHint || '',
         install_hint: info.install_hint || '',
-        error: ver.error || 'version probe failed',
+        error: null,
       };
     }
-    const auth = checkRunnerAuth(info.id, {
-      env,
-      home,
-      configDir,
-      magpieReachable: magpieOk,
-      magpieCodexReady: Boolean(magpieProbe?.codex_ready),
-    });
-    return {
-      id: info.id,
-      label: info.label,
-      status: auth.authenticated ? 'ready' : 'unauthenticated',
-      path: info.path,
-      version: ver.version || '',
-      auth_note: auth.note,
-      login_hint: auth.loginHint || '',
-      install_hint: info.install_hint || '',
-      error: null,
-    };
-  }));
+  };
+  await Promise.all(Array.from({ length: Math.min(4, rawRunners.length) }, probeRunnerWorker));
 
   const counts = { ready: 0, unauthenticated: 0, missing: 0, unsupported: 0 };
   for (const r of runnerResults) counts[r.status] = (counts[r.status] || 0) + 1;
@@ -905,14 +902,17 @@ export async function runDoctor({
     }
   } catch { /* absent */ }
 
-  // stale .lock scan across sessionsDir, .fresh-cursors, configDir
+  // stale .lock scan across sessionsDir, .fresh-cursors, configDir (capture dev/ino for TOCTOU-safe unlink)
   const staleLocks = [];
   for (const dir of [resolvedSessionsDir, cursorsDir, configDir]) {
     try {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.lock')) continue;
         const full = join(dir, entry.name);
-        if (isStaleLockFile(full, nowMs)) staleLocks.push(full);
+        if (isStaleLockFile(full, nowMs)) {
+          const st = statSync(full, { throwIfNoEntry: false });
+          if (st?.isFile()) staleLocks.push({ path: full, dev: st.dev, ino: st.ino });
+        }
       }
     } catch { /* ignore */ }
   }
@@ -944,10 +944,16 @@ export async function runDoctor({
 
   // Full disk bloat audit: runs/, codex-home/, hook-state/, /tmp/gempt-*, conversation_bindings, quota cooldowns
   const runsDirBytesBefore = directoryBytes(join(resolvedSessionsDir, 'runs'));
-  const codexHomeDir = env.GEMPT_CODEX_HOME?.trim() || join(configDir, 'codex-home');
+  const managedCodexHomeDir = join(configDir, 'codex-home');
+  const explicitCodexHome = env.GEMPT_CODEX_HOME?.trim();
+  const codexHomeDir = explicitCodexHome || managedCodexHomeDir;
+  const isManagedCodexHome = !explicitCodexHome || resolvePath(explicitCodexHome) === resolvePath(managedCodexHomeDir);
   const codexHomeBytesBefore = directoryBytes(codexHomeDir);
   const hookStateAuditBefore = pruneHookStateFiles(configDir, { nowMs, dryRun: true });
   const stepHomeAuditBefore = pruneStepHomeCaches(resolvedSessionsDir, { nowMs, dryRun: true });
+  const runLogsAuditBefore = pruneOldRunLogs(resolvedSessionsDir, { nowMs, dryRun: true });
+  const codexTmpAuditBefore = isManagedCodexHome ? pruneCodexHomeTemps(codexHomeDir, { nowMs, dryRun: true }) : { scanned: 0, pruned: 0, freed_bytes: 0 };
+  const codexSessionsAuditBefore = isManagedCodexHome ? pruneCodexHomeSessions(codexHomeDir, { nowMs, dryRun: true }) : { scanned: 0, pruned: 0, freed_bytes: 0 };
   const staleTempAuditBefore = pruneStaleTempDirs({ nowMs, dryRun: true });
   const staleBindingsAudit = configData ? pruneStaleConversationBindings(configData, { nowMs }) : { pruned: [], remaining: 0 };
   const sharedBreaker = getSharedBreaker(resolvedSessionsDir);
@@ -960,8 +966,10 @@ export async function runDoctor({
   let prunedMetadata = false;
   let compactedStats = null;
   let stepHomePruned = null;
+  let runLogsPruned = null;
   let hookStatePruned = null;
   let codexTmpPruned = null;
+  let codexSessionsPruned = null;
   let staleTempPruned = null;
   let bindingsPrunedCount = 0;
   let resetCooldownKeys = [];
@@ -975,8 +983,15 @@ export async function runDoctor({
   }
 
   if (fix) {
-    for (const lockFile of staleLocks) {
-      try { rmSync(lockFile, { force: true }); fixedLocks++; } catch { /* ignore */ }
+    for (const lock of staleLocks) {
+      try {
+        // Re-verify dev/ino and staleness right before unlink to close TOCTOU window after disk scans.
+        const current = statSync(lock.path, { throwIfNoEntry: false });
+        if (!current?.isFile() || current.dev !== lock.dev || current.ino !== lock.ino) continue;
+        if (!isStaleLockFile(lock.path, Date.now())) continue;
+        unlinkSync(lock.path);
+        fixedLocks++;
+      } catch { /* ignore */ }
     }
     if (fixedLocks > 0) fixesApplied.push(`Removed ${fixedLocks} stale .lock file(s)`);
 
@@ -1003,6 +1018,13 @@ export async function runDoctor({
       }
     }
 
+    if (runLogsAuditBefore.freed_bytes > 0) {
+      runLogsPruned = pruneOldRunLogs(resolvedSessionsDir, { nowMs, dryRun: false });
+      if (runLogsPruned.freed_bytes > 0) {
+        fixesApplied.push(`Pruned raw events/stderr logs from ${runLogsPruned.pruned_runs} terminal run(s) (>14d, freed ${formatBytes(runLogsPruned.freed_bytes)})`);
+      }
+    }
+
     if (hookStateAuditBefore.pruned > 0) {
       hookStatePruned = pruneHookStateFiles(configDir, { nowMs, dryRun: false });
       if (hookStatePruned.pruned > 0) {
@@ -1010,9 +1032,18 @@ export async function runDoctor({
       }
     }
 
-    codexTmpPruned = pruneCodexHomeTemps(codexHomeDir, { nowMs, dryRun: false });
-    if (codexTmpPruned.freed_bytes > 0) {
-      fixesApplied.push(`Pruned ${codexTmpPruned.pruned} stale codex-home/.tmp item(s) (>7d, freed ${formatBytes(codexTmpPruned.freed_bytes)})`);
+    if (isManagedCodexHome && codexTmpAuditBefore.freed_bytes > 0) {
+      codexTmpPruned = pruneCodexHomeTemps(codexHomeDir, { nowMs, dryRun: false });
+      if (codexTmpPruned.freed_bytes > 0) {
+        fixesApplied.push(`Pruned ${codexTmpPruned.pruned} stale codex-home temp item(s) (>7d, freed ${formatBytes(codexTmpPruned.freed_bytes)})`);
+      }
+    }
+
+    if (isManagedCodexHome && codexSessionsAuditBefore.freed_bytes > 0) {
+      codexSessionsPruned = pruneCodexHomeSessions(codexHomeDir, { nowMs, dryRun: false });
+      if (codexSessionsPruned.freed_bytes > 0) {
+        fixesApplied.push(`Pruned ${codexSessionsPruned.pruned} old codex-home rollout log(s) (>14d, freed ${formatBytes(codexSessionsPruned.freed_bytes)})`);
+      }
     }
 
     if (staleTempAuditBefore.pruned > 0) {
@@ -1059,8 +1090,10 @@ export async function runDoctor({
   const remainingCursors = staleCursors.length - fixedCursors;
   const remainingOrphansCount = opencodeOrphans.count;
   const effectiveRunsBytes = compactedStats?.after_bytes ?? runsDbBytes;
-  const effectiveRunsDirBytes = Math.max(0, runsDirBytesBefore - (stepHomePruned?.freed_bytes || 0));
-  const effectiveCodexHomeBytes = Math.max(0, codexHomeBytesBefore - (codexTmpPruned?.freed_bytes || 0));
+  const effectiveRunsDirBytes = Math.max(0, runsDirBytesBefore - (stepHomePruned?.freed_bytes || 0) - (runLogsPruned?.freed_bytes || 0));
+  const effectiveCodexHomeBytes = Math.max(0, codexHomeBytesBefore - (codexTmpPruned?.freed_bytes || 0) - (codexSessionsPruned?.freed_bytes || 0));
+  const prunableRunsBytes = (!stepHomePruned ? stepHomeAuditBefore.freed_bytes : 0) + (!runLogsPruned ? runLogsAuditBefore.freed_bytes : 0);
+  const prunableCodexBytes = (!codexTmpPruned ? codexTmpAuditBefore.freed_bytes : 0) + (!codexSessionsPruned ? codexSessionsAuditBefore.freed_bytes : 0);
   const remainingHookStates = hookStateAuditBefore.scanned - (hookStatePruned?.pruned || 0);
   const remainingStaleTemp = staleTempAuditBefore.matched - (staleTempPruned?.pruned || 0);
   const storageHasWarn = remainingLocks > 0
@@ -1076,7 +1109,7 @@ export async function runDoctor({
     || openCooldowns.length > 0;
   const storageDetails = [
     `SQLite DBs: runs.sqlite ${formatBytes(effectiveRunsBytes)}, swarm.sqlite ${formatBytes(swarmDbBytes)}`,
-    `Disk footprint: sessions/runs ${formatBytes(effectiveRunsDirBytes)}${stepHomeAuditBefore.freed_bytes > 0 && !stepHomePruned ? ` (${formatBytes(stepHomeAuditBefore.freed_bytes)} prunable step-home cache)` : ''}, codex-home ${formatBytes(effectiveCodexHomeBytes)}`,
+    `Disk footprint: sessions/runs ${formatBytes(effectiveRunsDirBytes)}${prunableRunsBytes > 0 ? ` (${formatBytes(prunableRunsBytes)} prunable)` : ''}, codex-home ${formatBytes(effectiveCodexHomeBytes)}${prunableCodexBytes > 0 ? ` (${formatBytes(prunableCodexBytes)} prunable >14d)` : ''}`,
     `Hook states & cursors: ${remainingHookStates} hook-state files (${hookStateAuditBefore.pruned - (hookStatePruned?.pruned || 0)} stale >14d), ${cursorTotal - fixedCursors} .fresh-cursors (${remainingCursors} stale >7d)`,
     `Temp & locks: ${remainingLocks} stale .lock, ${remainingStaleTemp} /tmp/gempt-* dir(s)${staleBindingsAudit.pruned.length - bindingsPrunedCount > 0 ? `, ${staleBindingsAudit.pruned.length - bindingsPrunedCount} stale conversation_bindings` : ''}`,
     `Share worktrees: ${totalWorktrees} total (${orphanedWorktrees.length} inactive/orphaned)`,
@@ -1084,15 +1117,15 @@ export async function runDoctor({
     ...(openCooldowns.length ? [`Active quota cooldowns: ${openCooldowns.map((c) => `${c.key} (${Math.ceil(c.remaining_ms / 1000)}s)`).join(', ')}`] : []),
   ];
   let storageHint;
-  if (remainingLocks > 0 || remainingCursors > 50 || (stepHomeAuditBefore.freed_bytes > 0 && !stepHomePruned) || remainingStaleTemp > STALE_TEMP_WARN_COUNT) {
-    storageHint = 'Run `gempt doctor --fix` to clean stale locks, expired cursors, step-home caches, and temp dirs';
-    addManual('Clean stale locks, caches & temp dirs', 'gempt doctor --fix');
+  if (remainingLocks > 0 || remainingCursors > 50 || prunableRunsBytes > 0 || prunableCodexBytes > 0 || remainingStaleTemp > STALE_TEMP_WARN_COUNT) {
+    storageHint = 'Run `gempt doctor --fix` to clean stale locks, expired cursors, old run/codex logs, step-home caches, and temp dirs';
+    addManual('Clean stale locks, caches & old logs', 'gempt doctor --fix');
   }
   if (openCooldowns.length > 0) {
     addManual('Reset stale shared quota cooldowns', 'gempt doctor --reset-cooldown');
   }
   if (orphanedWorktrees.length > 0) {
-    addManual('Inspect / prune old share worktrees', 'gempt worktree list && gempt worktree prune');
+    addManual('Inspect / prune old share worktrees', 'gempt worktree list --all && gempt worktree prune --all');
   }
   if (effectiveRunsBytes > 50 * 1024 * 1024) {
     addManual('Compact runs.sqlite', 'gempt compact-db');
@@ -1200,7 +1233,7 @@ export async function runDoctor({
       });
       addManual('Install or configure cua-driver', 'Install cua-driver on PATH / ~/.local/bin or set cua.command in ~/.config/gempt/config.json');
     } else {
-      const cuaVer = await probeVersionFn(resolvedCua.server.command, { env, platform, timeoutMs: 1500 });
+      const cuaVer = await probeVersionFn(resolvedCua.server.command, { env, platform, timeoutMs: effectiveVersionTimeoutMs });
       const verOk = Boolean(cuaVer?.ok || cuaVer?.version);
       checks.push({
         id: 'cua',

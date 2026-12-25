@@ -646,12 +646,15 @@ test('Swarm records HandoffPacket on turn finish and injects it ahead of raw boa
   assert.ok(combined.length <= 1000);
 
   // 2. Spawn claude scout worker and finish its turn -> persists HandoffPacket
+  const magpieConfigDir = join(root, 'magpie');
+  mkdirSync(magpieConfigDir, { recursive: true });
   const dispatches = [];
   const engineOpts = {
     configPath,
     sessionsDir,
+    magpieConfigDir,
     root: repoDir,
-    env: { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir },
+    env: { ...process.env, GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, MAGPIE_CONFIG_DIR: magpieConfigDir },
     dispatchRunImpl: async (args, opts) => {
       dispatches.push({ args, opts });
       return {

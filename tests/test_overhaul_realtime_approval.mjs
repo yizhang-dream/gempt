@@ -221,13 +221,16 @@ test('SSE hub streams live and swarm events, sends keepalive pings, and tears do
   const root = makeTmp(t);
   const configPath = join(root, 'config.json');
   const sessionsDir = join(root, 'sessions');
+  const magpieConfigDir = join(root, 'magpie');
   mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(magpieConfigDir, { recursive: true });
   writeFileSync(configPath, JSON.stringify({ version: 1 }));
 
   const svc = await startServer({
     port: 0,
     configPath,
     sessionsDir,
+    magpieConfigDir,
     manageAppServer: false,
     reaperIntervalMs: 0,
     sseOptions: { pollMs: 40, debounceMs: 10, keepaliveMs: 120 },
@@ -739,7 +742,9 @@ test('POST /api/live/retry re-launches failed/interrupted runs with overrides an
   const root = makeTmp(t);
   const sessionsDir = join(root, 'sessions');
   const configPath = join(root, 'config.json');
+  const magpieConfigDir = join(root, 'magpie');
   mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(magpieConfigDir, { recursive: true });
   writeFileSync(configPath, JSON.stringify({ version: 1 }));
 
   const failedId = 'e'.repeat(32);
@@ -789,7 +794,7 @@ test('POST /api/live/retry re-launches failed/interrupted runs with overrides an
       reasoning_effort: 'high',
     }),
     opaqueOrigin: false,
-  }, { sessionsDir, configPath, root, dispatchRunImpl });
+  }, { sessionsDir, configPath, magpieConfigDir, root, dispatchRunImpl });
 
   assert.equal(retryReply.status, 200);
   assert.equal(retryReply.body.ok, true);
@@ -922,7 +927,9 @@ test('POST /api/swarm/add spawns a worker into an existing swarm and GET /api/mo
   const root = makeTmp(t);
   const sessionsDir = join(root, 'sessions');
   const configPath = join(root, 'config.json');
+  const magpieConfigDir = join(root, 'magpie');
   mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(magpieConfigDir, { recursive: true });
   writeFileSync(configPath, JSON.stringify({
     version: 1,
     routing_policy: { work_split: 'balanced' },
@@ -958,7 +965,7 @@ test('POST /api/swarm/add spawns a worker into an existing swarm and GET /api/mo
       workspace: 'inherit',
     }),
     opaqueOrigin: false,
-  }, { sessionsDir, configPath, root, dispatchRunImpl });
+  }, { sessionsDir, configPath, magpieConfigDir, root, dispatchRunImpl });
 
   assert.equal(addRes.status, 200);
   assert.equal(addRes.body.ok, true);

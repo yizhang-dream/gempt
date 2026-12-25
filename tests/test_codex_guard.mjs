@@ -714,3 +714,72 @@ test('Codex group runner affinity: group/codex-* routes to codex CLI (never open
   assert.equal(checkCodexConsultAllowed({ models: ['group/codex-astra-strict'], cfg, magpieConfigDir: magpieDir }).allowed, false);
   assert.equal(checkCodexConsultAllowed({ models: ['group/westlake-ds'], cfg, magpieConfigDir: magpieDir }).allowed, true);
 });
+
+test('auditMagpieCodexHygiene ignores failed 401 auth retries when counting relays and reports auth_failed_accounts', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gempt-codex-relay-401-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const magpieDir = join(dir, 'magpie');
+  mkdirSync(join(magpieDir, 'routing'), { recursive: true });
+  writeFileSync(join(magpieDir, 'providers.json'), JSON.stringify({
+    providers: [{ id: 'codex', routing: 'pace-drain', nativeCompaction: true, capCareful: false, accountProxies: { 'a@x.test': 'http://127.0.0.1:8001' } }],
+    groups: [{ id: 'codex-astra-strict', members: ['codex/gpt-6.3-astra'], affinity: 'strict' }],
+  }));
+  writeFileSync(join(magpieDir, 'settings.json'), JSON.stringify({ trayUsageEvery: 30 }));
+  writeFileSync(join(magpieDir, 'routing', '2026-12-25.jsonl'), [
+    // Turn 1: acct-revoked fails locally with 401 auth error, acct-live succeeds with 200 -> NOT a relay!
+    JSON.stringify({
+      provider: 'codex',
+      session: 'sess-no-relay',
+      time: '2026-12-25T02:00:00Z',
+      affinity: { why: 'first' },
+      tries: [
+        { id: 'codex@revoked@example.com', status: 401, fail: 'auth' },
+        { id: 'codex@live@example.com', status: 200 },
+      ],
+    }),
+    // Turn 2: acct-live continues serving the same session with 200 -> still 1 serving account
+    JSON.stringify({
+      provider: 'codex',
+      session: 'sess-no-relay',
+      time: '2026-12-25T02:01:00Z',
+      affinity: { why: 'strict' },
+      tries: [
+        { id: 'codex@live@example.com', status: 200 },
+      ],
+    }),
+    // Account that had 401 earlier but later recovered with 200 -> cleared from auth_failed_accounts
+    JSON.stringify({
+      provider: 'codex',
+      session: '',
+      time: '2026-12-25T02:01:30Z',
+      tries: [{ id: 'codex@recovered@example.com', status: 401, fail: 'auth' }],
+    }),
+    JSON.stringify({
+      provider: 'codex',
+      session: 'sess-recovered',
+      time: '2026-12-25T02:01:45Z',
+      tries: [{ id: 'codex@recovered@example.com', status: 200 }],
+    }),
+    // Real relay: two distinct accounts both served 200 on the same session
+    JSON.stringify({
+      provider: 'codex',
+      session: 'sess-real-relay',
+      time: '2026-12-25T02:02:00Z',
+      affinity: { why: 'first' },
+      tries: [{ id: 'codex@acct1@example.com', status: 200 }],
+    }),
+    JSON.stringify({
+      provider: 'codex',
+      session: 'sess-real-relay',
+      time: '2026-12-25T02:03:00Z',
+      affinity: { why: 'failover' },
+      tries: [{ id: 'codex@acct2@example.com', status: 200 }],
+    }),
+  ].join('\n'));
+
+  const hygiene = auditMagpieCodexHygiene({ magpieConfigDir: magpieDir, cfg: {} });
+  assert.equal(hygiene.checks.relay_count, 1);
+  assert.equal(hygiene.checks.relay_sessions[0].session, 'sess-real-relay');
+  assert.deepEqual(hygiene.checks.auth_failed_accounts, ['codex@revoked@example.com']);
+  assert.ok(hygiene.warnings.some((w) => /401\/revoked OAuth/i.test(w)));
+});

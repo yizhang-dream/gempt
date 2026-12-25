@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { compactCommandsForPersistence } from './command-output.mjs';
 import { resolveSessionsDir } from './config.mjs';
 import { pruneFreshCursors } from './host-fresh.mjs';
@@ -173,23 +174,40 @@ export function compactSessionFiles(sessionsDir, { dryRun = false } = /** @type 
   return summary;
 }
 
-function isStaleLockFile(lockPath, stat, staleMs, nowMs) {
-  let content = '';
-  try { content = readFileSync(lockPath, 'utf8').trim(); } catch { return false; }
-  const match = /^([1-9]\d*):(\d+)$/.exec(content);
-  if (!match) return (nowMs - stat.mtimeMs) > staleMs;
-  const pid = Number(match[1]);
-  const createdMs = Number(match[2]);
-  if (pid > 0x7fffffff) return true;
+export function parseLockOwner(lockPath) {
   try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if (error?.code === 'ESRCH') return true;
-    // EPERM means process exists under another user; fall through to age check.
+    const raw = readFileSync(lockPath, 'utf8').trim();
+    if (!raw) return { pid: null, kind: 'empty' };
+    if (/^\d+$/.test(raw)) return { pid: Number(raw), kind: 'pid' };
+    // Daemon ownership lock format: "<pid> <uuid>" (e.g. app-server.json.lock)
+    const daemonMatch = /^([1-9]\d*)\s+\S+/.exec(raw);
+    if (daemonMatch) return { pid: Number(daemonMatch[1]), kind: 'daemon' };
+    // Operation lock format: "<pid>:<timestamp>" (e.g. state.mjs withLock)
+    const colonMatch = /^([1-9]\d*):(\d+)$/.exec(raw);
+    if (colonMatch) return { pid: Number(colonMatch[1]), kind: 'op', createdMs: Number(colonMatch[2]) };
+    const parsed = JSON.parse(raw);
+    const pid = Number(parsed?.pid);
+    return Number.isSafeInteger(pid) && pid > 0 ? { pid, kind: 'json' } : { pid: null, kind: 'unknown' };
+  } catch {
+    return { pid: null, kind: 'unknown' };
   }
-  if (pid === process.pid) return false;
-  const ageMs = nowMs - Math.max(Number.isFinite(createdMs) ? createdMs : 0, stat.mtimeMs);
-  return ageMs > staleMs;
+}
+
+export function isStaleLockFile(lockPath, nowMs = Date.now(), {
+  staleMs = DEFAULT_LOCK_STALE_MS,
+  isPidAlive = pidAlive,
+  stat = null,
+} = /** @type {Record<string, any>} */ ({})) {
+  const st = stat || statSync(lockPath, { throwIfNoEntry: false });
+  if (!st || !st.isFile()) return false;
+  const owner = parseLockOwner(lockPath);
+  if (owner.pid) {
+    if (owner.pid > 0x7fffffff) return true;
+    // Passive maintenance tools must NEVER delete a lock whose owning process is still alive
+    // (long-running exec-worker/consult turns hold .node.lock and app-server holds app-server.json.lock).
+    return !isPidAlive(owner.pid);
+  }
+  return (nowMs - st.mtimeMs) > staleMs;
 }
 
 export function pruneStaleLocks(sessionsDir, {
@@ -216,7 +234,7 @@ export function pruneStaleLocks(sessionsDir, {
       const stat = statSync(fullPath, { throwIfNoEntry: false });
       if (!stat) continue;
       summary.scanned++;
-      if (!isStaleLockFile(fullPath, stat, staleMs, nowMs)) continue;
+      if (!isStaleLockFile(fullPath, nowMs, { staleMs, stat })) continue;
       summary.removed++;
       summary.freed_bytes += stat.size;
       if (!dryRun) {
@@ -326,27 +344,143 @@ export function pruneHookStateFiles(configDir, {
   return summary;
 }
 
+function latestTreeMtimeMs(target, maxDepth = 4) {
+  let st;
+  try { st = lstatSync(target); } catch { return 0; }
+  let latest = st.mtimeMs;
+  if (st.isSymbolicLink() || !st.isDirectory() || maxDepth <= 0) return latest;
+  let entries;
+  try { entries = readdirSync(target, { withFileTypes: true }); } catch { return latest; }
+  for (const entry of entries) {
+    const childLatest = latestTreeMtimeMs(join(target, entry.name), maxDepth - 1);
+    if (childLatest > latest) latest = childLatest;
+  }
+  return latest;
+}
+
+const PROTECTED_CODEX_TMP_RE = /^(?:arg0(?:[-_].*)?|plugins)$|\.lock$/i;
+
 export function pruneCodexHomeTemps(codexHomeDir, {
   minAgeMs = 7 * 24 * 3600 * 1000,
   nowMs = Date.now(),
   dryRun = false,
 } = /** @type {Record<string, any>} */ ({})) {
-  const dotTmp = join(codexHomeDir, '.tmp');
   const summary = { scanned: 0, pruned: 0, freed_bytes: 0 };
-  let entries;
-  try { entries = readdirSync(dotTmp, { withFileTypes: true }); } catch { return summary; }
-  for (const entry of entries) {
-    summary.scanned++;
-    const full = join(dotTmp, entry.name);
-    const st = statSync(full, { throwIfNoEntry: false });
-    if (!st || (nowMs - st.mtimeMs) < minAgeMs) continue;
-    const bytes = directoryBytes(full);
-    summary.pruned++;
-    summary.freed_bytes += bytes;
-    if (!dryRun) {
-      try { rmSync(full, { recursive: true, force: true }); } catch { /* ignore */ }
+  for (const sub of ['.tmp', 'tmp']) {
+    const tmpDir = join(codexHomeDir, sub);
+    const dirStat = lstatSync(tmpDir, { throwIfNoEntry: false });
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+    let entries;
+    try { entries = readdirSync(tmpDir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      // Never delete active Codex app-server runtime dirs (e.g. tmp/arg0-linux holding apply_patch/.lock)
+      if (PROTECTED_CODEX_TMP_RE.test(entry.name)) continue;
+      summary.scanned++;
+      const full = join(tmpDir, entry.name);
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink()) continue;
+      const latestMs = st.isDirectory() ? latestTreeMtimeMs(full) : st.mtimeMs;
+      if ((nowMs - latestMs) < minAgeMs) continue;
+      const bytes = directoryBytes(full);
+      summary.pruned++;
+      summary.freed_bytes += bytes;
+      if (!dryRun) {
+        try { rmSync(full, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
   }
+  return summary;
+}
+
+const PRUNABLE_RUN_LOG_FILES = ['events.jsonl', 'worker.stderr.log'];
+
+export function pruneOldRunLogs(sessionsDir, {
+  maxAgeMs = 14 * 24 * 3600 * 1000,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const resolved = resolveSessionsDir(sessionsDir);
+  const runsDir = join(resolved, 'runs');
+  const summary = { scanned: 0, pruned_runs: 0, pruned_files: 0, skipped_active_or_recent: 0, freed_bytes: 0 };
+  let entries;
+  try { entries = readdirSync(runsDir, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const runDir = join(runsDir, entry.name);
+    const stateFile = join(runDir, 'state.json');
+    const stateStat = statSync(stateFile, { throwIfNoEntry: false });
+    if (!stateStat) continue;
+    let record = null;
+    try { record = JSON.parse(readFileSync(stateFile, 'utf8')); } catch { record = null; }
+    summary.scanned++;
+    if (!record || !TERMINAL_STATES.has(record.state)) {
+      summary.skipped_active_or_recent++;
+      continue;
+    }
+    const runTs = parseTimestampMs(record.finished_at)
+      ?? parseTimestampMs(record.updated_at)
+      ?? parseTimestampMs(record.progress?.updated_at)
+      ?? stateStat.mtimeMs;
+    if ((nowMs - runTs) < maxAgeMs) {
+      summary.skipped_active_or_recent++;
+      continue;
+    }
+    let freedForRun = 0;
+    let removedFiles = 0;
+    for (const fileName of PRUNABLE_RUN_LOG_FILES) {
+      const full = join(runDir, fileName);
+      const st = statSync(full, { throwIfNoEntry: false });
+      if (!st || !st.isFile()) continue;
+      freedForRun += st.size;
+      removedFiles++;
+      if (!dryRun) {
+        try { unlinkSync(full); } catch { /* ignore */ }
+      }
+    }
+    if (removedFiles > 0) {
+      summary.pruned_runs++;
+      summary.pruned_files += removedFiles;
+      summary.freed_bytes += freedForRun;
+    }
+  }
+  return summary;
+}
+
+export function pruneCodexHomeSessions(codexHomeDir, {
+  maxAgeMs = 14 * 24 * 3600 * 1000,
+  nowMs = Date.now(),
+  dryRun = false,
+} = /** @type {Record<string, any>} */ ({})) {
+  const sessionsRoot = join(codexHomeDir, 'sessions');
+  const summary = { scanned: 0, pruned: 0, freed_bytes: 0 };
+  const rootStat = lstatSync(sessionsRoot, { throwIfNoEntry: false });
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return summary;
+  const walk = (dir) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        walk(full);
+        if (!dryRun) {
+          // Atomic rmdir only succeeds if empty (never races with concurrent Codex rollout creation).
+          try { rmdirSync(full); } catch { /* non-empty or already removed */ }
+        }
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+      summary.scanned++;
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || (nowMs - st.mtimeMs) < maxAgeMs) continue;
+      summary.pruned++;
+      summary.freed_bytes += st.size;
+      if (!dryRun) {
+        try { unlinkSync(full); } catch { /* ignore */ }
+      }
+    }
+  };
+  walk(sessionsRoot);
   return summary;
 }
 
@@ -389,6 +523,8 @@ export function compactRunsDatabase(sessionsDir, {
   pruneCursors = true,
   pruneLocks = true,
   pruneStepHome = true,
+  pruneRunLogs = false,
+  runLogsMaxAgeMs = 14 * 24 * 3600 * 1000,
   cursorMaxAgeMs = DEFAULT_CURSOR_MAX_AGE_MS,
   lockStaleMs = DEFAULT_LOCK_STALE_MS,
   stepHomeMinAgeMs = DEFAULT_STEP_HOME_MIN_AGE_MS,
@@ -470,8 +606,11 @@ export function compactRunsDatabase(sessionsDir, {
   const stepHome = pruneStepHome
     ? pruneStepHomeCaches(resolved, { minAgeMs: stepHomeMinAgeMs, nowMs, dryRun })
     : { scanned: 0, pruned: 0, skipped_active_or_recent: 0, freed_bytes: 0 };
+  const runLogs = pruneRunLogs
+    ? pruneOldRunLogs(resolved, { maxAgeMs: runLogsMaxAgeMs, nowMs, dryRun })
+    : { scanned: 0, pruned_runs: 0, pruned_files: 0, skipped_active_or_recent: 0, freed_bytes: 0 };
 
-  const totalSavedBytes = savedBytes + sessions.saved_bytes + freshCursors.freed_bytes + locks.freed_bytes + stepHome.freed_bytes;
+  const totalSavedBytes = savedBytes + sessions.saved_bytes + freshCursors.freed_bytes + locks.freed_bytes + stepHome.freed_bytes + runLogs.freed_bytes;
   return {
     ok: true,
     db_path: dbPath,
@@ -487,6 +626,7 @@ export function compactRunsDatabase(sessionsDir, {
     fresh_cursors: freshCursors,
     locks,
     step_home: stepHome,
+    run_logs: runLogs,
     total_saved_bytes: totalSavedBytes,
   };
 }

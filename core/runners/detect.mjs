@@ -249,17 +249,29 @@ export function clearCliHelpCache() {
   cliHelpCache.clear();
 }
 
+const CLI_HELP_TRANSIENT_TTL_MS = 30_000;
+
 export function probeCliHelp(binPath, subcommandArgs = [], opts = /** @type {Record<string, any>} */ ({})) {
   try {
     const key = JSON.stringify([binPath, subcommandArgs]);
-    if (cliHelpCache.has(key)) return cliHelpCache.get(key);
+    const timeout = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 8000;
+    const cached = cliHelpCache.get(key);
+    if (cached) {
+      if (!cached.transient) return cached.help;
+      if (Date.now() < cached.expiresAt && timeout <= cached.timeoutMs) return cached.help;
+    }
     const invocation = resolveExecutableInvocation(binPath, opts);
     const result = spawnSync(invocation.command, invocation.buildArgs([...subcommandArgs, '--help']), {
-      cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: 5000,
+      cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout,
       windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...invocation.options,
     });
+    const transient = Boolean(result.error || result.signal);
     const help = { ok: !result.error && result.status === 0, text: [result.stdout, result.stderr].filter(Boolean).join('\n') };
-    cliHelpCache.set(key, help);
+    // Permanently cache deterministic probes; short-TTL transient errors/timeouts so hung CLIs don't
+    // repeatedly freeze the event loop while allowing retries after recovery or with a larger timeout.
+    cliHelpCache.set(key, transient
+      ? { transient: true, timeoutMs: timeout, expiresAt: Date.now() + CLI_HELP_TRANSIENT_TTL_MS, help }
+      : { transient: false, help });
     return help;
   } catch {
     return { ok: false, text: '' };

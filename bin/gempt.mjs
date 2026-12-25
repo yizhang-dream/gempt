@@ -36,7 +36,7 @@ import { buildWorkflowTrace, renderTraceMarkdown } from '../core/workflow-trace.
 import { claimSwarmTask, completeSwarmTask, createSwarmTasks, listSwarmTasks, updateSwarmTask } from '../core/swarm-tasks.mjs';
 import { runWait, STATUS_USAGE, waitUsage } from '../core/wait.mjs';
 import {
-  applyShareWorktree, assertShareWorktree, diffShareWorktree, pruneShareWorktrees,
+  applyShareWorktree, assertShareWorktree, diffShareWorktree, pruneAllShareWorktrees, pruneShareWorktrees,
   removeShareWorktree, syncPrunedWorktreeSessions, worktreesRoot,
 } from '../core/worktrees.mjs';
 import { findCodexCli } from '../magpie_plugin/lib/app-server-manager.mjs';
@@ -67,7 +67,7 @@ const commands = {
   status: { 'run-id': string, 'run-ids': string, wait: flag, 'wait-all': flag,
     'heartbeat-sec': string, 'stale-sec': string },
   economics: { range: string, host: string, limit: string },
-  'compact-db': { 'sessions-dir': string, 'dry-run': flag, 'no-archive': flag },
+  'compact-db': { 'sessions-dir': string, 'dry-run': flag, 'no-archive': flag, 'prune-logs': flag },
   init: { 'non-interactive': flag, failover: string, sandbox: string,
     'utility-model': string, 'dry-run': flag },
   tier: {},
@@ -76,7 +76,7 @@ const commands = {
   steer: {},
   interrupt: {},
   'reply-tool': { failure: flag, text: string, message: string },
-  'prune-worktrees': { 'max-age-hours': string },
+  'prune-worktrees': { 'max-age-hours': string, all: flag },
   worktree: { check: flag, '3way': flag, force: flag, 'max-age-hours': string, all: flag, 'require-approval': flag, 'approval-policy': string },
   'print-mcp': { installed: flag, target: string },
   board: { 'worker-context': string, swarm: string, from: string, kind: string, text: string, since: string, seqs: string, limit: string,
@@ -104,7 +104,7 @@ const usages = {
   logs: '<RUN_ID> [--tail N] [--follow|-f]',
   watch: '[--interval MS] [--once] [--active]',
   economics: '[--range 1h|6h|today|24h|7d|30d|all] [--host ID] [--limit N]',
-  'compact-db': '[--sessions-dir PATH] [--dry-run] [--no-archive]',
+  'compact-db': '[--sessions-dir PATH] [--dry-run] [--no-archive] [--prune-logs]',
   'restart-server': '[--force]',
   init: '[--non-interactive] [--failover MODE] [--sandbox MODE] [--utility-model MODEL] [--dry-run]',
   tier: '[TIER]',
@@ -113,13 +113,13 @@ const usages = {
   steer: 'RUN_ID MESSAGE',
   interrupt: 'RUN_ID',
   'reply-tool': 'RUN_ID CALL_ID TEXT|- [--failure]\n       gempt reply-tool RUN_ID [CALL_ID] (--text | --message) TEXT|- [--failure]',
-  'prune-worktrees': '[REPO_PATH] [--max-age-hours N]',
+  'prune-worktrees': '[REPO_PATH] [--all] [--max-age-hours N]',
   worktree: {
     list: '[REPO_PATH] [--all]',
     diff: '<RUN_ID|PATH>',
     apply: '<RUN_ID|PATH> [--check] [--3way] [--require-approval] [--approval-policy POLICY]',
     discard: '<RUN_ID|PATH> [--force]',
-    prune: '[REPO_PATH] [--max-age-hours N]',
+    prune: '[REPO_PATH] [--all] [--max-age-hours N]',
   },
   'print-mcp': '[--installed] [--target PATH]',
   workflow: {
@@ -213,12 +213,19 @@ function formatEconomicsSummary(report) {
 
 function formatCompactionStats(stats) {
   const mb = (bytes) => `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return [
+  const lines = [
     `GemPT DB Compaction (${stats.dry_run ? 'dry-run' : 'applied'})`,
     `Database: ${stats.db_path}${stats.missing ? ' (missing)' : ''}`,
     `Rows: ${stats.rows_compacted ?? 0} / ${stats.rows_total ?? 0} compacted`,
     `Size: ${mb(stats.before_bytes ?? 0)} -> ${mb(stats.after_bytes ?? 0)} (saved ${mb(stats.saved_bytes ?? 0)}, ${stats.reduction_pct ?? 0}%)`,
-  ].join('\n');
+  ];
+  if (stats.run_logs?.pruned_files > 0) {
+    lines.push(`Run logs: pruned ${stats.run_logs.pruned_files} file(s) from ${stats.run_logs.pruned_runs} terminal run(s) (freed ${mb(stats.run_logs.freed_bytes ?? 0)})`);
+  }
+  if ((stats.total_saved_bytes ?? 0) > (stats.saved_bytes ?? 0)) {
+    lines.push(`Total reclaimed: ${mb(stats.total_saved_bytes)}`);
+  }
+  return lines.join('\n');
 }
 
 function choose(value, allowed, label) {
@@ -752,6 +759,7 @@ async function main([command, ...args]) {
       result = compactRunsDatabase(compactDir, {
         dryRun: values['dry-run'] === true,
         archiveCommands: values['no-archive'] !== true,
+        pruneRunLogs: values['prune-logs'] === true,
       });
       if (mode !== 'json') {
         console.log(formatCompactionStats(result));
@@ -841,10 +849,12 @@ async function main([command, ...args]) {
         break;
       }
       if (action === 'prune') {
-        const repoPath = resolvePath(second || process.cwd());
+        if (values.all && second) throw new Error('Cannot combine --all with an explicit REPO_PATH in `gempt worktree prune`.');
         const hours = values['max-age-hours'] !== undefined ? Number(values['max-age-hours']) : 168;
         if (!Number.isFinite(hours) || hours < 0) throw new Error('Invalid --max-age-hours value.');
-        result = pruneShareWorktrees(repoPath, { maxAgeMs: hours * 3600 * 1000, sessionsDir });
+        result = values.all
+          ? pruneAllShareWorktrees({ maxAgeMs: hours * 3600 * 1000, sessionsDir })
+          : pruneShareWorktrees(resolvePath(second || process.cwd()), { maxAgeMs: hours * 3600 * 1000, sessionsDir });
         if (mode !== 'json') {
           console.log(formatWorktreePrune(result, { color }));
           return;
@@ -883,10 +893,12 @@ async function main([command, ...args]) {
       break;
     }
     case 'prune-worktrees': {
-      const repoPath = resolvePath(value || process.cwd());
+      if (values.all && value) throw new Error('Cannot combine --all with an explicit REPO_PATH in `gempt prune-worktrees`.');
       const hours = values['max-age-hours'] !== undefined ? Number(values['max-age-hours']) : 168;
       if (!Number.isFinite(hours) || hours < 0) throw new Error('Invalid --max-age-hours value.');
-      result = pruneShareWorktrees(repoPath, { maxAgeMs: hours * 3600 * 1000 });
+      result = values.all
+        ? pruneAllShareWorktrees({ maxAgeMs: hours * 3600 * 1000, sessionsDir })
+        : pruneShareWorktrees(resolvePath(value || process.cwd()), { maxAgeMs: hours * 3600 * 1000, sessionsDir });
       break;
     }
     case 'board':

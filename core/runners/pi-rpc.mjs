@@ -330,7 +330,8 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     journal.setIdentity(null, null, { control_url: controlUrl, control_token: token });
 
     const configuredStartupSec = Number(ctx.startupTimeoutSec ?? ctx.env?.GEMPT_RPC_STARTUP_SEC);
-    const startupTimeoutSec = Number.isFinite(configuredStartupSec) && configuredStartupSec > 0 ? configuredStartupSec : 5;
+    const defaultStartupSec = Number.isFinite(ctx.timeoutSec) && ctx.timeoutSec > 0 ? Math.min(12, ctx.timeoutSec) : 12;
+    const startupTimeoutSec = Number.isFinite(configuredStartupSec) && configuredStartupSec > 0 ? configuredStartupSec : defaultStartupSec;
     startupTimer = duplex.armTimeout('startup', () => {
       const err = new Error(`${runnerLabel} RPC startup timed out.`);
       duplex.rejectPending(err);

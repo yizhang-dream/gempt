@@ -507,9 +507,27 @@ export function shouldDisableCodexNativeFork({
   return Boolean(pool.available && pool.totalAccounts > 1);
 }
 
+export function assertCodexPoolAvailable({
+  args, prior, target, cfg, magpieConfigDir, env, runErrorFn,
+}) {
+  const guardCfg = getCodexGuardConfig(cfg, env);
+  const effectiveModel = args?.model || target?.model || prior?.model;
+  const effectiveCli = args?.cli || target?.cli || prior?.cli;
+  if (guardCfg.enabled && guardCfg.blockWhenAllCapped && isCodexTargetConfig(cfg, { model: effectiveModel, cli: effectiveCli, magpieConfigDir, env })) {
+    const pool = readMagpieCodexPoolState({ magpieConfigDir, env, cfg });
+    if (pool.available && pool.healthyAccounts.length === 0) {
+      const offCount = pool.totalAccounts - pool.activeAccounts.length;
+      throw runErrorFn(
+        `[GemPT Codex Guard] All ${pool.totalAccounts} Codex account(s) are unavailable (${offCount} benched/off, ${pool.activeAccounts.length} at or above soft cap 5h>=${guardCfg.softCap5h}% / 7d>=${guardCfg.softCap7d}%). Wait for reset or run 'gempt codex-health --passive'.`,
+        429,
+      );
+    }
+  }
+}
+
 export function applyCodexDispatchGuard({
   args, candidate, forkOnly, resume, sessionId, prior, target, cfg, magpieConfigDir, env, nativeSessionIdFn,
-  runErrorFn, nextSessionIdFn,
+  runErrorFn, nextSessionIdFn, checkPoolCap = true,
 }) {
   const targetCli = args.cli || target?.cli || prior?.cli || getExecutionConfig(cfg).default_cli;
   const targetModel = args.model || target?.model || prior?.model;
@@ -534,16 +552,8 @@ export function applyCodexDispatchGuard({
       effectiveGoal = buildCodexSoftCapHandoffGoal(args.goal, prior, g);
     }
   }
-  const guardCfg = getCodexGuardConfig(cfg, env);
-  if (guardCfg.enabled && guardCfg.blockWhenAllCapped && isCodexTargetConfig(cfg, { model: args.model || target?.model, cli: args.cli || target?.cli, magpieConfigDir, env })) {
-    const pool = readMagpieCodexPoolState({ magpieConfigDir, env, cfg });
-    if (pool.available && pool.healthyAccounts.length === 0) {
-      const offCount = pool.totalAccounts - pool.activeAccounts.length;
-      throw runErrorFn(
-        `[GemPT Codex Guard] All ${pool.totalAccounts} Codex account(s) are unavailable (${offCount} benched/off, ${pool.activeAccounts.length} at or above soft cap 5h>=${guardCfg.softCap5h}% / 7d>=${guardCfg.softCap7d}%). Wait for reset or run 'gempt codex-health --passive'.`,
-        429,
-      );
-    }
+  if (checkPoolCap) {
+    assertCodexPoolAvailable({ args, prior, target, cfg, magpieConfigDir, env, runErrorFn });
   }
   const handoffDecision = codexGuardHandoff
     ? { action: 'fresh', reason: `${codexGuardHandoff.reason}_handoff`, prior_session_id: codexGuardHandoff.prior_session_id, bound_account: codexGuardHandoff.account, used_5h: codexGuardHandoff.used5h, used_7d: codexGuardHandoff.used7d }
@@ -750,6 +760,7 @@ export function auditMagpieCodexHygiene({
     duplicate_proxies: [],
     relay_sessions: [],
     relay_count: 0,
+    auth_failed_accounts: [],
   };
   if (!dir) return { available: false, warnings, checks };
 
@@ -817,6 +828,7 @@ export function auditMagpieCodexHygiene({
         .sort()
         .slice(-Math.max(1, Number(lookbackDays) || 2));
       const sessionAccounts = new Map();
+      const authFailedAccounts = new Set();
       for (const file of files) {
         const text = readFileSync(join(routingDir, file), 'utf8');
         for (const line of text.split('\n')) {
@@ -824,17 +836,30 @@ export function auditMagpieCodexHygiene({
           let row;
           try { row = JSON.parse(line); } catch { continue; }
           if (row?.provider !== 'codex') continue;
-          const sid = String(row.session || '').trim();
           const tries = Array.isArray(row.tries) ? row.tries : [];
-          if (!sid || !tries.length) continue;
-          const who = String(tries[0]?.id || '').trim();
-          if (!who) continue;
+          if (!tries.length) continue;
+          const servedIds = [];
+          for (const t of tries) {
+            const tid = String(t?.id || '').trim();
+            if (!tid) continue;
+            if (t?.fail === 'auth' || Number(t?.status) === 401) {
+              authFailedAccounts.add(tid);
+            } else if (!t?.fail && ((Number(t?.status) >= 200 && Number(t?.status) < 300) || t?.status == null)) {
+              // Account succeeded later in chronological log -> clear prior stale 401 flag.
+              authFailedAccounts.delete(tid);
+              if (!servedIds.includes(tid)) servedIds.push(tid);
+            }
+          }
+          const sid = String(row.session || '').trim();
+          if (!sid || !servedIds.length) continue;
           let rec = sessionAccounts.get(sid);
           if (!rec) {
             rec = { session: sid, accounts: [], lastWhy: null, lastAt: null };
             sessionAccounts.set(sid, rec);
           }
-          if (!rec.accounts.includes(who)) rec.accounts.push(who);
+          for (const who of servedIds) {
+            if (!rec.accounts.includes(who)) rec.accounts.push(who);
+          }
           rec.lastWhy = row?.affinity?.why || rec.lastWhy;
           rec.lastAt = row.time || rec.lastAt;
         }
@@ -845,8 +870,12 @@ export function auditMagpieCodexHygiene({
         }
       }
       checks.relay_count = checks.relay_sessions.length;
+      checks.auth_failed_accounts = [...authFailedAccounts].sort();
       if (checks.relay_count > 0) {
         warnings.push(`Detected ${checks.relay_count} recent cross-account relayed Codex session(s) in Magpie routing logs.`);
+      }
+      if (checks.auth_failed_accounts.length > 0) {
+        warnings.push(`Recent 401/revoked OAuth failures seen on ${checks.auth_failed_accounts.length} account(s): ${checks.auth_failed_accounts.join(', ')}.`);
       }
     } catch { /* non-fatal routing log read */ }
   }

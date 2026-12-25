@@ -17,10 +17,12 @@ async function fixture(t, profile) {
   const configPath = join(root, 'settings', 'config.json');
   mkdirSync(dirname(configPath));
   const sessionsDir = join(root, 'sessions');
+  const magpieConfigDir = join(root, 'magpie');
+  mkdirSync(magpieConfigDir, { recursive: true });
   const transcriptPath = join(cwd, 'transcript.jsonl');
   const health = join(cwd, 'health.json');
   writeFileSync(health, JSON.stringify({ status: 'running', pid: process.pid, ws_url: 'ws://127.0.0.1' }));
-  const env = { GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, GEMPT_WORKSPACE_ROOT: cwd, GEMPT_APP_SERVER_STATE: health };
+  const env = { GEMPT_CONFIG: configPath, GEMPT_SESSIONS_DIR: sessionsDir, MAGPIE_CONFIG_DIR: magpieConfigDir, GEMPT_WORKSPACE_ROOT: cwd, GEMPT_APP_SERVER_STATE: health };
   for (const [key, value] of Object.entries(env)) {
     const original = process.env[key];
     t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });

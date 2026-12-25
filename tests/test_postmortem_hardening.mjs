@@ -60,6 +60,7 @@ import { createInterface } from 'node:readline';
 if (process.argv.includes('--help')) { console.log('--mode rpc --thinking'); process.exit(0); }
 const input = createInterface({ input: process.stdin });
 const send = (v) => console.log(JSON.stringify(v));
+const seenUi = new Set();
 input.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.type === 'get_state') return send({ id: msg.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'step-ui-1' } });
@@ -74,7 +75,8 @@ input.on('line', (line) => {
   }
   if (msg.type === 'extension_ui_response') {
     appendFileSync(${JSON.stringify(capture)}, JSON.stringify(msg) + '\\n');
-    if (msg.id === 'ui-confirm-1') {
+    seenUi.add(msg.id);
+    if (seenUi.has('ui-confirm-1') && seenUi.has('ui-select-1')) {
       send({
         type: 'tool_execution_end',
         toolCallId: 't1',

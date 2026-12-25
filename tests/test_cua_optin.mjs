@@ -284,10 +284,13 @@ test('gpt_run schema, dispatchRun gates, zero-secret persistence, runner selecti
   assert.equal(autoPreferCodex.ok, true);
   assert.equal(autoPreferCodex.cli, 'codex');
 
+  const emptyMagpieDir = join(root, 'empty-magpie');
+  mkdirSync(emptyMagpieDir, { recursive: true });
   const baseEnv = {
     ...process.env,
     GEMPT_CONFIG: configPath,
     GEMPT_SESSIONS_DIR: sessionsDir,
+    MAGPIE_CONFIG_DIR: emptyMagpieDir,
     GEMPT_DISABLE_EXEC_POOL: '1',
     DISPLAY: ':42',
     XAUTHORITY: '/tmp/test-xauth',
@@ -960,10 +963,13 @@ test('Fix 1 & Fix 6: no post-start resume replay, pre-turn missing thread still 
     status: 'running', ws_url: `ws://127.0.0.1:${port}`, auth_header: 'Authorization', auth_token: 'tok', gateway_url: gatewayUrl,
   }));
 
+  const emptyMagpieDir = join(root, 'empty-magpie');
+  mkdirSync(emptyMagpieDir, { recursive: true });
   const env = {
     ...process.env,
     GEMPT_CONFIG: configPath,
     GEMPT_SESSIONS_DIR: sessionsDir,
+    MAGPIE_CONFIG_DIR: emptyMagpieDir,
     GEMPT_APP_SERVER_STATE: statePath,
     GEMPT_DISABLE_EXEC_POOL: '1',
     DISPLAY: ':0',

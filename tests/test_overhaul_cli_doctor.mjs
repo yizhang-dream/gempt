@@ -10,7 +10,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { stagePluginBundle, validatePluginBundle } from '../core/agy-install.mjs';
-import { runDoctor } from '../core/cli-doctor.mjs';
+import { isStaleLockFile, runDoctor } from '../core/cli-doctor.mjs';
+import { pruneCodexHomeSessions, pruneCodexHomeTemps, pruneOldRunLogs } from '../core/db-compact.mjs';
+import { clearCliHelpCache, probeCliHelp } from '../core/runners/detect.mjs';
+import { readTokenRatio } from '../magpie_plugin/lib/token-ratio.mjs';
 import {
   formatCliError, formatDoctorReport, formatRootHelp, formatUnifiedDiff,
   isUsageError, resolveOutputMode, stripAnsi, supportsColor,
@@ -543,4 +546,145 @@ test('core/agy-install.mjs requires Node.js 22.13+ message and omits dead runtim
   stagePluginBundle(staged, { portable: true });
   assert.equal(existsSync(join(staged, 'runtime', 'magpie_plugin', 'ui', 'http.js')), false);
   await validatePluginBundle(staged, resolveNodeExecutable(), f.env, { portable: true });
+});
+
+test('hygiene maintenance: live daemon lock protection, old log & codex-home pruning, worktree prune --all, and non-poisoned help cache', async (t) => {
+  const f = makeFixture(t, 'gempt-maint-hygiene-');
+  const nowMs = Date.now();
+  const oldDate = new Date(nowMs - 20 * 24 * 3600 * 1000);
+
+  // 1. Live "<pid> <uuid>" daemon lock AND live "<pid>:<ts>" long-running .node.lock are NEVER stale while PID is alive
+  const liveLock = join(f.configDir, 'app-server.json.lock');
+  writeFileSync(liveLock, `${process.pid} 11927c39-f3c6-4986-bcd2-d46fc6fbf528`);
+  utimesSync(liveLock, oldDate, oldDate);
+  assert.equal(isStaleLockFile(liveLock, nowMs, { isPidAlive: () => true }), false);
+  assert.equal(isStaleLockFile(liveLock, nowMs, { isPidAlive: () => false }), true);
+  const liveOpLock = join(f.sessionsDir, 'exec-long.node.lock');
+  writeFileSync(liveOpLock, `${process.pid}:${nowMs - 600_000}`);
+  utimesSync(liveOpLock, oldDate, oldDate);
+  assert.equal(isStaleLockFile(liveOpLock, nowMs, { isPidAlive: () => true }), false);
+  assert.equal(isStaleLockFile(liveOpLock, nowMs, { isPidAlive: () => false }), true);
+
+  // 2. pruneOldRunLogs cleans bulky events.jsonl/worker.stderr.log ONLY on >14d terminal runs, preserving state.json/commands.jsonl
+  const oldRunDir = join(f.sessionsDir, 'runs', '1'.repeat(32));
+  const recentRunDir = join(f.sessionsDir, 'runs', '2'.repeat(32));
+  const activeRunDir = join(f.sessionsDir, 'runs', '3'.repeat(32));
+  for (const d of [oldRunDir, recentRunDir, activeRunDir]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(oldRunDir, 'state.json'), JSON.stringify({ state: 'finished', finished_at: oldDate.toISOString() }));
+  writeFileSync(join(oldRunDir, 'events.jsonl'), 'x'.repeat(2048));
+  writeFileSync(join(oldRunDir, 'worker.stderr.log'), 'err'.repeat(200));
+  writeFileSync(join(oldRunDir, 'commands.jsonl'), '{"cmd":"ok"}\n');
+  writeFileSync(join(recentRunDir, 'state.json'), JSON.stringify({ state: 'finished', finished_at: new Date(nowMs - 3600_000).toISOString() }));
+  writeFileSync(join(recentRunDir, 'events.jsonl'), 'keep-recent');
+  writeFileSync(join(activeRunDir, 'state.json'), JSON.stringify({ state: 'running', updated_at: oldDate.toISOString() }));
+  writeFileSync(join(activeRunDir, 'events.jsonl'), 'keep-active');
+
+  const logPrune = pruneOldRunLogs(f.sessionsDir, { nowMs, dryRun: false });
+  assert.equal(logPrune.pruned_runs, 1);
+  assert.equal(logPrune.pruned_files, 2);
+  assert.equal(existsSync(join(oldRunDir, 'events.jsonl')), false);
+  assert.equal(existsSync(join(oldRunDir, 'worker.stderr.log')), false);
+  assert.equal(existsSync(join(oldRunDir, 'state.json')), true);
+  assert.equal(existsSync(join(oldRunDir, 'commands.jsonl')), true);
+  assert.equal(existsSync(join(recentRunDir, 'events.jsonl')), true);
+  assert.equal(existsSync(join(activeRunDir, 'events.jsonl')), true);
+
+  // 3. pruneCodexHomeTemps cleans BOTH .tmp and tmp while protecting tmp/arg0-linux; pruneCodexHomeSessions cleans >14d rollout files
+  const codexHome = join(f.configDir, 'codex-home');
+  mkdirSync(join(codexHome, '.tmp', 'old-dot'), { recursive: true });
+  mkdirSync(join(codexHome, 'tmp', 'old-plain'), { recursive: true });
+  mkdirSync(join(codexHome, 'tmp', 'arg0-linux', 'codex-arg0live'), { recursive: true });
+  mkdirSync(join(codexHome, 'sessions', '2026', '11', '01'), { recursive: true });
+  mkdirSync(join(codexHome, 'sessions', '2026', '12', '25'), { recursive: true });
+  writeFileSync(join(codexHome, '.tmp', 'old-dot', 'a.txt'), '1234');
+  writeFileSync(join(codexHome, 'tmp', 'old-plain', 'b.txt'), '5678');
+  writeFileSync(join(codexHome, 'tmp', 'arg0-linux', 'codex-arg0live', '.lock'), '');
+  utimesSync(join(codexHome, '.tmp', 'old-dot', 'a.txt'), oldDate, oldDate);
+  utimesSync(join(codexHome, '.tmp', 'old-dot'), oldDate, oldDate);
+  utimesSync(join(codexHome, 'tmp', 'old-plain', 'b.txt'), oldDate, oldDate);
+  utimesSync(join(codexHome, 'tmp', 'old-plain'), oldDate, oldDate);
+  utimesSync(join(codexHome, 'tmp', 'arg0-linux', 'codex-arg0live', '.lock'), oldDate, oldDate);
+  utimesSync(join(codexHome, 'tmp', 'arg0-linux'), oldDate, oldDate);
+  const oldRollout = join(codexHome, 'sessions', '2026', '11', '01', 'rollout-old.jsonl');
+  const newRollout = join(codexHome, 'sessions', '2026', '12', '25', 'rollout-new.jsonl');
+  writeFileSync(oldRollout, '{"old":1}\n');
+  writeFileSync(newRollout, '{"new":1}\n');
+  utimesSync(oldRollout, oldDate, oldDate);
+
+  const tmpPrune = pruneCodexHomeTemps(codexHome, { nowMs, dryRun: false });
+  assert.equal(tmpPrune.pruned, 2);
+  assert.equal(existsSync(join(codexHome, 'tmp', 'arg0-linux', 'codex-arg0live', '.lock')), true);
+  const sessPrune = pruneCodexHomeSessions(codexHome, { nowMs, dryRun: false });
+  assert.equal(sessPrune.pruned, 1);
+  assert.equal(existsSync(oldRollout), false);
+  assert.equal(existsSync(newRollout), true);
+
+  // 4. gempt worktree prune --all cleans clean worktrees across multiple repos while keeping dirty ones
+  const repo2 = join(f.root, 'repo2');
+  mkdirSync(repo2, { recursive: true });
+  git(repo2, 'init', '-q');
+  git(repo2, 'config', 'user.email', 'test@example.com');
+  git(repo2, 'config', 'user.name', 'Test User');
+  writeFileSync(join(repo2, 'b.txt'), 'hello\n');
+  git(repo2, 'add', '.');
+  git(repo2, 'commit', '-qm', 'init repo2');
+  const wtClean1 = ensureShareWorktree(f.repo, 'sess-all-1', f.env);
+  const wtClean2 = ensureShareWorktree(repo2, 'sess-all-2', f.env);
+  const wtDirty = ensureShareWorktree(repo2, 'sess-all-dirty', f.env);
+  writeFileSync(join(wtDirty.worktree_root, 'b.txt'), 'dirty\n');
+  const pruneAll = JSON.parse((await execFileAsync(
+    process.execPath,
+    [CLI_PATH, 'worktree', 'prune', '--all', '--max-age-hours', '0', '--json'],
+    { cwd: f.repo, env: f.env },
+  )).stdout);
+  assert.ok(pruneAll.removed.includes(wtClean1.worktree_root));
+  assert.ok(pruneAll.removed.includes(wtClean2.worktree_root));
+  assert.ok(pruneAll.kept.includes(wtDirty.worktree_root));
+
+  // 5. probeCliHelp must NOT cache transient ETIMEDOUT results
+  clearCliHelpCache();
+  const slowCli = join(f.binDir, 'slow-help.mjs');
+  const flagFile = join(f.root, 'slow-once.flag');
+  writeFileSync(slowCli, [
+    'import { existsSync, writeFileSync } from "node:fs";',
+    `const flag = ${JSON.stringify(flagFile)};`,
+    'if (!existsSync(flag)) { writeFileSync(flag, "1"); setTimeout(() => process.exit(0), 2000); }',
+    'else { console.log("--mode rpc"); process.exit(0); }',
+  ].join('\n'));
+  const firstProbe = probeCliHelp(slowCli, [], { timeoutMs: 120, env: f.env });
+  assert.equal(firstProbe.ok, false);
+  const secondProbe = probeCliHelp(slowCli, [], { timeoutMs: 3000, env: f.env });
+  assert.equal(secondProbe.ok, true);
+  assert.match(secondProbe.text, /--mode rpc/);
+
+  // 6. Monotonic >2MB usage.jsonl binary-search seek is exact and retains 7d cache across 7d -> 1h -> 7d switches
+  const bigMagpie = join(f.root, 'big-magpie');
+  const emptyBrain = join(f.root, 'empty-brain');
+  mkdirSync(bigMagpie, { recursive: true });
+  mkdirSync(emptyBrain, { recursive: true });
+  const pad = 'p'.repeat(220);
+  const lines = [];
+  const oldStart = nowMs - 20 * 24 * 3600 * 1000;
+  for (let i = 0; i < 8500; i += 1) {
+    lines.push(JSON.stringify({ t: new Date(oldStart + i * 60_000).toISOString(), provider: 'codex', model: 'gpt-6.3-astra', in: 10, out: 5, pad }));
+  }
+  // 50 rows inside 7d (3 days ago) and 20 rows inside 1h (10 min ago)
+  const threeDaysAgo = nowMs - 3 * 24 * 3600 * 1000;
+  for (let i = 0; i < 50; i += 1) {
+    lines.push(JSON.stringify({ t: new Date(threeDaysAgo + i * 1000).toISOString(), provider: 'codex', model: 'gpt-6.3-astra', in: 100, out: 20, pad }));
+  }
+  const tenMinAgo = nowMs - 10 * 60 * 1000;
+  for (let i = 0; i < 20; i += 1) {
+    lines.push(JSON.stringify({ t: new Date(tenMinAgo + i * 1000).toISOString(), provider: 'codex', model: 'gpt-6.3-astra', in: 200, out: 30, pad }));
+  }
+  writeFileSync(join(bigMagpie, 'usage.jsonl'), `${lines.join('\n')}\n`);
+  const ratioOpts = { configPath: f.configPath, sessionsDir: f.sessionsDir, brainDir: emptyBrain, magpieConfigDir: bigMagpie, nowMs, cacheTtlMs: 0, env: f.env };
+  const r7a = readTokenRatio({ ...ratioOpts, range: '7d' });
+  const r1h = readTokenRatio({ ...ratioOpts, range: '1h' });
+  const r7b = readTokenRatio({ ...ratioOpts, range: '7d' });
+  assert.equal(r7a.sources.magpie_records, 70);
+  assert.equal(r1h.sources.magpie_records, 20);
+  assert.equal(r7b.sources.magpie_records, 70);
+  assert.equal(r7a.sources.usage_truncated, false);
+  assert.equal(r7a.gpt.fresh, 50 * 120 + 20 * 230);
 });

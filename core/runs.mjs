@@ -21,7 +21,7 @@ import { getWorker, retireChildWorkers, setSwarmTitle, upsertWorker, upsertRunLi
 import { finalizeQualityGates, hasQualityGates, removeVerificationPacket } from './runs-gates.mjs';
 import { acquirePooledWorker } from './exec-pool.mjs';
 import { evaluateEconomist } from './economist.mjs';
-import { validateExplicitModel } from './magpie.mjs'; import { applyCodexDispatchGuard, resolveQuotaWorkSplit } from './codex-guard.mjs';
+import { validateExplicitModel } from './magpie.mjs'; import { applyCodexDispatchGuard, assertCodexPoolAvailable, formatQuotaFallbackBanner, resolveQuotaWorkSplit } from './codex-guard.mjs';
 import { recordEconomistDecision, updateEconomistActualUsage } from './economist-telemetry.mjs';
 import {
   ACTIVE_STATES, WARM_SESSION_TTL_MS, applyTerminal, attachPartialEvidence, buildAutoWarmFork, buildBoardWaitCommand, buildReplyCommand,
@@ -671,7 +671,8 @@ export async function dispatchRun(args, {
       }
       const cfg = resolveEffectiveConfig(raw, policyHost);
       validateExplicitModel(args.model, cfg);
-      const workSplit = resolveQuotaWorkSplit(cfg, { configPath: config, magpieConfigDir, env, model: args.model, cli: args.cli }).effective;
+      const quotaSwitch = resolveQuotaWorkSplit(cfg, { configPath: config, magpieConfigDir, env, model: args.model || prior?.model, cli: args.cli || prior?.cli });
+      const workSplit = quotaSwitch.effective;
       const hostRoot = !args.swarm_id && !swarmWake && !swarmFork && !workflowParent;
       const lead = hostRoot && workSplit === 'autopilot';
       const bypass = workSplitBypass(config, policyHost, workSplit);
@@ -704,7 +705,7 @@ export async function dispatchRun(args, {
         }
         const ecoCfg = economistDecision?.mode === 'active' ? getEconomistConfig(cfg) : null;
         const ecoOpts = ecoCfg ? { ttlMs: ecoCfg.warm_ttl_sec * 1000, contextLimit: ecoCfg.hard_context_limit, allowRollbackFork: ['failure_rollback', 'interrupt_rollback'].includes(economistDecision?.checkpoint_type) } : undefined;
-        const cg = applyCodexDispatchGuard({ args, candidate, forkOnly, resume, sessionId, prior, target, cfg, magpieConfigDir, env, nativeSessionIdFn: nativeSessionId, runErrorFn: runError, nextSessionIdFn: () => `exec-${randomUUID()}` });
+        const cg = applyCodexDispatchGuard({ args, candidate, forkOnly, resume, sessionId, prior, target, cfg, magpieConfigDir, env, nativeSessionIdFn: nativeSessionId, runErrorFn: runError, nextSessionIdFn: () => `exec-${randomUUID()}`, checkPoolCap: false });
         if (cg.rejectCandidate) return false;
         if (candidate && !forkOnly && (workspace !== 'inherit' || !canReuseSession(prior, candidate, target, workSplit, !legacyNative, sessions, ecoOpts))) return false;
         if (candidate && forkOnly && (!canAutoForkSession(prior, candidate, target, sessions, Date.now(), ecoOpts) || !(autoWarmFork = buildAutoWarmFork(prior, candidate)))) return false;
@@ -725,24 +726,14 @@ export async function dispatchRun(args, {
         });
         const resumePrior = (forkOnly || codexGuardHandoff) ? null : prior;
         if (hasRuntimeConfig(raw)) dispatchPolicy = policySnapshot(cfg);
+        assertCuaDispatchAllowed({ args, cfg, env, isReadOnly, getExecutionConfig, getRunner, runError });
         const gate = hostRoot ? checkWorkSplitDispatch(workSplit, 'gpt_run', args, { bypass })
           : checkWorkSplitDispatch(workSplit, 'gpt_swarm', { action: 'add' }, { worker: Boolean(parent), bypass });
-        if (!gate.allowed) throw new Error(gate.reason);
-        assertCuaDispatchAllowed({ args, cfg, env, isReadOnly, getExecutionConfig, getRunner, runError });
+        if (!gate.allowed) throw quotaSwitch.autoSuspended ? runError(formatQuotaFallbackBanner(quotaSwitch), 429) : new Error(gate.reason);
         const { unrestrictedInspect } = getExecSandboxConfig(cfg, args);
         if (workSplit === 'assist' && resumePrior && (resumePrior.worktree_path || resumePrior.workspace === 'share'
             || resumePrior.access === 'change' || (!unrestrictedInspect && resumePrior.sandbox !== 'read-only'))) {
           throw runError('[GemPT Assist] Resume requires a read-only session in the inherited workspace. Omit session_id to start a new inspection.', 400);
-        }
-        if (resumePrior?.worktree_path && statSync(resumePrior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
-          sourceCwd = resolvePath(resumePrior.source_cwd || requestedCwd);
-          cwd = resolvePath(resumePrior.cwd || resumePrior.worktree_path);
-          worktreePath = resolvePath(resumePrior.worktree_path);
-          if ((!samePath(requestedCwd, sourceCwd) && !samePath(requestedCwd, cwd)) || !withinPath(cwd, worktreePath)) {
-            throw new Error(`Exec resume must stay in the original workspace '${sourceCwd}'.`);
-          }
-        } else if (workspace === 'share' && !worktreePath) {
-          ({ cwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
         }
         if (workSplit === 'assist') {
           if (!hostId) throw runError('[GemPT Assist] Supply host_conversation_id to count this inspection against the user turn.', 400);
@@ -757,12 +748,21 @@ export async function dispatchRun(args, {
               atomicJson(statePath, state);
               throw runError('[GemPT Assist] GPT fresh share exceeds 20%. Use a focused gpt_ask or inspect locally this turn.', 409);
             }
-            if (runIds.length >= limit) {
-              throw runError('[GemPT Assist] Only one inspect run is available per user turn.', 409);
-            }
+            if (runIds.length >= limit) throw runError('[GemPT Assist] Only one inspect run is available per user turn.', 409);
+            assertCodexPoolAvailable({ args, prior, target, cfg, magpieConfigDir, env, runErrorFn: runError });
             atomicJson(statePath, { ...state, assist_dispatch: { turn, run_ids: [...runIds, id] } });
             inspectReservation = statePath;
           });
+        } else assertCodexPoolAvailable({ args, prior, target, cfg, magpieConfigDir, env, runErrorFn: runError });
+        if (resumePrior?.worktree_path && statSync(resumePrior.worktree_path, { throwIfNoEntry: false })?.isDirectory()) {
+          sourceCwd = resolvePath(resumePrior.source_cwd || requestedCwd);
+          cwd = resolvePath(resumePrior.cwd || resumePrior.worktree_path);
+          worktreePath = resolvePath(resumePrior.worktree_path);
+          if ((!samePath(requestedCwd, sourceCwd) && !samePath(requestedCwd, cwd)) || !withinPath(cwd, worktreePath)) {
+            throw new Error(`Exec resume must stay in the original workspace '${sourceCwd}'.`);
+          }
+        } else if (workspace === 'share' && !worktreePath) {
+          ({ cwd, worktree_root: worktreePath } = ensureShareWorktree(cwd, sessionId, env));
         }
         const executionTimeout = resolveExecTimeoutSec({ codex: cfg?.codex, timeoutSec, effort: getMcpEffort(cfg?.routing_policy) });
         const effectiveFork = swarmFork || autoWarmFork;

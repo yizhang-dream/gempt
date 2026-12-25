@@ -161,11 +161,11 @@ export function formatRootHelp({ version = '', color = supportsColor() } = {}) {
     row('interrupt <RUN_ID>', 'Stop an active run cleanly'),
     row('reply-tool <RUN_ID> [CALL] TEXT', 'Reply to a pending ask_gemini tool call'),
     sec('Worktrees'),
-    row('worktree list [REPO]', 'List isolated share worktrees and their git status'),
+    row('worktree list [REPO] [--all]', 'List isolated share worktrees and their git status'),
     row('worktree diff <RUN_ID|PATH>', 'Show colorized unified diff for a share worktree'),
     row('worktree apply <ID> [--check|--3way]', 'Dry-run or apply share worktree changes to source repo'),
     row('worktree discard <ID> [--force]', 'Remove a share worktree cleanly'),
-    row('worktree prune [REPO]', 'Prune stale clean share worktrees and git metadata'),
+    row('worktree prune [REPO] [--all]', 'Prune stale clean share worktrees and git metadata'),
     row('prune-worktrees [REPO]', 'Legacy alias for worktree prune'),
     sec('Swarm & Board'),
     row('swarm <add|status|kill|model|...>', 'Manage multi-agent swarms and worker models'),
@@ -177,7 +177,7 @@ export function formatRootHelp({ version = '', color = supportsColor() } = {}) {
     row('sandbox [MODE]', 'View or set default Codex sandbox mode'),
     row('effort [LEVEL] [--tier TIER]', 'View or set reasoning effort level'),
     row('economics [--range 7d]', 'Show Economist cache-savings & routing analytics'),
-    row('compact-db [--dry-run]', 'Compact runs.sqlite command logs and reclaim disk space'),
+    row('compact-db [--dry-run] [--prune-logs]', 'Compact runs.sqlite command logs and reclaim disk space'),
     row('restart-server [--force]', 'Restart the resident Codex app-server daemon'),
     row('mcp', 'Start the GemPT MCP stdio server'),
     sec('Global Options'),
@@ -338,10 +338,12 @@ export function formatWorktreePrune(result, { color = supportsColor() } = {}) {
   const st = createStyle(color);
   const removed = result?.removed || [];
   const kept = result?.kept || [];
+  const broken = result?.broken || [];
   const lines = [
-    `${st.bold('Worktree Prune')}: removed ${st.green(removed.length)}, kept ${st.dim(kept.length)}, metadata ${result?.metadata_pruned ? st.green('pruned') : st.dim('unchanged')}`,
+    `${st.bold('Worktree Prune')}: removed ${st.green(removed.length)}, kept ${st.dim(kept.length)}${broken.length ? `, broken ${st.yellow(broken.length)}` : ''}, metadata ${result?.metadata_pruned ? st.green('pruned') : st.dim('unchanged')}`,
   ];
   for (const p of removed) lines.push(`  ${st.green('-')} ${p}`);
+  for (const p of broken) lines.push(`  ${st.yellow('!')} ${p} (orphaned/broken git metadata; inspect and remove manually)`);
   return lines.join('\n');
 }
 

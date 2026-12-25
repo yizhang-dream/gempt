@@ -895,6 +895,70 @@ export function pruneShareWorktrees(sourceRepo, { activePaths = new Set(), maxAg
   return { removed, kept, metadata_pruned: pruneWorktreeMetadata(repoRoot, env) };
 }
 
+export function pruneAllShareWorktrees({
+  activePaths = new Set(),
+  maxAgeMs = 7 * 24 * 3600 * 1000,
+  env = process.env,
+  sessionsDir = resolveSessionsDir(env.GEMPT_SESSIONS_DIR),
+} = /** @type {Record<string, any>} */ ({})) {
+  const root = worktreesRoot(env);
+  const active = new Set([...activePaths].filter(Boolean).map((p) => resolvePath(p)));
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    entries = [];
+  }
+  const byRepo = new Map();
+  const broken = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === 'branches') continue;
+    const candidate = resolvePath(join(root, entry.name));
+    let repoRoot = null;
+    try {
+      const common = gitPath(candidate, '--git-common-dir', env);
+      if (common && basename(common) === '.git') {
+        const parent = resolvePath(dirname(common));
+        if (statSync(parent, { throwIfNoEntry: false })?.isDirectory()) repoRoot = parent;
+      } else if (common) {
+        // Bare repos and submodule gitdirs: only accept if the common dir itself is a valid repo.
+        const isBare = git(common, ['rev-parse', '--is-bare-repository'], env);
+        if (isBare.status === 0 && isBare.stdout.trim() === 'true') {
+          repoRoot = resolvePath(common);
+        }
+      }
+    } catch { /* fall through to broken */ }
+    if (!repoRoot) {
+      broken.push(candidate);
+      continue;
+    }
+    if (!byRepo.has(repoRoot)) byRepo.set(repoRoot, []);
+    byRepo.get(repoRoot).push({ name: entry.name, path: candidate });
+  }
+  const removed = [];
+  const kept = [];
+  let metadataPruned = false;
+  const nowMs = Date.now();
+  for (const [repo, candidates] of byRepo) {
+    for (const { name, path: candidate } of candidates) {
+      try { assertShareWorktree(repo, candidate, env); } catch { broken.push(candidate); continue; }
+      const stat = statSync(candidate, { throwIfNoEntry: false });
+      if (active.has(candidate) || (maxAgeMs > 0 && stat && nowMs - stat.mtimeMs < maxAgeMs)) {
+        kept.push(candidate);
+        continue;
+      }
+      const pruned = withLockSync(join(sessionsDir, `${name}.dispatch.lock`), () => {
+        const busy = listActiveRoster({ limit: Infinity, sessionsDir, includeUnconfirmed: true }).some(({ worktree_path: wtPath, cwd: runCwd }) =>
+          (wtPath && sameOrWithin(resolvePath(wtPath), candidate)) || (runCwd && sameOrWithin(resolvePath(runCwd), candidate)));
+        return !busy && removeShareWorktree(repo, candidate, env, { sessionsDir });
+      }, { staleMs: 120_000 });
+      if (pruned) removed.push(candidate);
+      else kept.push(candidate);
+    }
+    if (pruneWorktreeMetadata(repo, env)) metadataPruned = true;
+  }
+  return { removed, kept, broken, repos: [...byRepo.keys()], metadata_pruned: metadataPruned };
+}
+
 export { pruneShareWorktrees as pruneWorktrees };
 
 export function ensureBranchWorkspace(cwd, sessionId, env = process.env) {
