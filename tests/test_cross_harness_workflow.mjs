@@ -400,7 +400,7 @@ test('dispatchWorkflow + workflow-worker subprocess + gpt_swarm(action="workflow
     const cancelled = await interruptRun(bg.run_id, { configPath, sessionsDir });
     assert.equal(cancelled.ok, true);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(sessionsDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(sessionsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

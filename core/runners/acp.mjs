@@ -222,13 +222,19 @@ export function createAcpRunner(options = /** @type {Record<string, any>} */ ({}
         journal.finish('completed');
         return result;
       } catch (error) {
+        const guardErr = journal.getGuardError?.();
+        const effectiveError = guardErr || error;
         if (stderr.trim()) journal.recordStderr(stderr);
-        if (error instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
+        if (guardErr) {
+          journal.finish('interrupted', guardErr.message);
+          throw guardErr;
+        }
+        if (effectiveError instanceof TurnInterrupted || isRunInterruptRequested(journal.directory)) {
           journal.finish('interrupted', 'ACP turn interrupted.');
           throw new TurnInterrupted('ACP turn interrupted.');
         }
-        journal.finish('failed', error.message);
-        throw error;
+        journal.finish('failed', effectiveError.message);
+        throw effectiveError;
       } finally {
         if (transport) {
           if (activeSessionId && !completed) {

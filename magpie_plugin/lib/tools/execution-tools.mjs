@@ -369,6 +369,7 @@ export function createExecutionTools({
             tier: resolved.tier,
             breaker: sharedBreaker,
             pricingConfig: runtime.cfg,
+            blindReview: Boolean(args.blind_review),
             signal: callCtx?.signal || null,
             caller: ({ model, messages: modeMessages, instructions: modeInstructions, signal }) => callConsultCandidate({
               cacheKey: createHash('sha256').update(JSON.stringify([cacheKey, model])).digest('hex'),
@@ -441,7 +442,7 @@ export function createExecutionTools({
           const summary = formatSummaryHeader({
             mode: consultMode,
             tier: resolved.tier,
-            model: servedLabel,
+            model: args.blind_review ? 'blind-review' : servedLabel,
             effort,
             sessionId,
             elapsedSec,
@@ -450,6 +451,7 @@ export function createExecutionTools({
               escalated: resolved.escalated ? 'yes' : '',
               auto_effort: autoEffortInfo ? `${autoEffortInfo.effort}(score=${autoEffortInfo.score})` : '',
               agreement: multiResult.synthesis.agreement_level,
+              blind: args.blind_review ? 'yes' : '',
               degraded: multiResult.degraded ? 'yes' : '',
             },
           });

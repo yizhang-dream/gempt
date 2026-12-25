@@ -152,6 +152,7 @@ export function formatRootHelp({ version = '', color = supportsColor() } = {}) {
     row('version', 'Print GemPT version (--version, -v)'),
     sec('Run & Observe'),
     row('run --goal TEXT [options]', 'Dispatch an autonomous coding or inspection run'),
+    row('rescue [RUN_ID] [--cli CLI]', 'Rescue a failed/interrupted run with a validated HandoffPacket'),
     row('ask --goal TEXT [options]', 'Ask a Magpie model a quick consultation question'),
     row('status [RUN_ID] [--wait]', 'Show workspace overview or inspect/wait on a run'),
     row('wait <RUN_ID> [options]', 'Block until a run or batch finishes (or needs reply)'),
@@ -594,6 +595,16 @@ export function formatMergeQueueResult(payload, { color = supportsColor() } = {}
   if (Array.isArray(payload?.order) && payload.order.length) {
     lines.push(`  ${st.dim('Order:')}  ${payload.order.join(' → ')}`);
   }
+  if (payload?.preflight) {
+    const pf = payload.preflight;
+    const conflictCount = pf.conflict_count ?? pf.conflict_task_ids?.length ?? 0;
+    const overlapCount = pf.pairwise_overlaps?.length ?? 0;
+    const cleanCount = pf.clean_count ?? 0;
+    const pfSummary = conflictCount || overlapCount
+      ? st.yellow(`clean=${cleanCount}, predicted_conflicts=${conflictCount}, pairwise_overlaps=${overlapCount}`)
+      : st.green(`all ${cleanCount} clean (zero-side-effect merge-tree)`);
+    lines.push(`  ${st.dim('Preflight:')} ${pfSummary}`);
+  }
 
   const allItems = [...(payload?.results || []), ...(payload?.skipped || [])];
   if (!allItems.length) {
@@ -717,6 +728,30 @@ export function buildErrorHint(error, { command = '', configPath = '' } = {}) {
     return 'Start Magpie to launch the GemPT web console, or run `gempt watch` for a terminal dashboard.';
   }
   return '';
+}
+
+export function formatRescuePlan(plan, { color = supportsColor() } = {}) {
+  const st = createStyle(color);
+  const src = plan?.source_run || {};
+  const val = plan?.validation || {};
+  const pct = Math.round((Number(val.freshness_ratio) || 0) * 100);
+  const lines = [
+    `${st.bold('GemPT Rescue')} ${plan?.dry_run ? st.yellow('[dry-run]') : st.green('[dispatched]')}`,
+    `  ${st.dim('Source run:')} ${st.cyan(src.run_id || '—')} (${stateBadge(src.state, st)}${src.cli ? `, cli=${src.cli}` : ''}${src.model ? `, model=${src.model}` : ''})`,
+    `  ${st.dim('Failure:')}    ${truncateText(src.error || 'unknown', 96)}`,
+    `  ${st.dim('Target cwd:')} ${plan?.target_cwd || '—'}`,
+    `  ${st.dim('Handoff:')}    ${val.usable ? st.green(`usable (${pct}% fresh)`) : st.yellow(`stale (${pct}% fresh)`)}${val.drift_note ? ` — ${val.drift_note}` : ''}`,
+  ];
+  if (plan?.rescue_run?.run_id) {
+    lines.push(`  ${st.dim('Rescue run:')} ${st.cyan(plan.rescue_run.run_id)} (${stateBadge(plan.rescue_run.state, st)})`);
+    if (plan.rescue_run.wait_command) {
+      lines.push(`  ${st.dim('Wait cmd:')}   ${plan.rescue_run.wait_command}`);
+    }
+  }
+  if (plan?.dry_run && plan?.prompt) {
+    lines.push('', st.dim('--- Rescue Handoff Prompt ---'), plan.prompt);
+  }
+  return lines.join('\n');
 }
 
 export function formatCliError(error, { command, firstArgument, configPath, usageFn, color = supportsColor(process.stderr) } = {}) {

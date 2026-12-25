@@ -11,7 +11,8 @@ function runnerKey(runnerId) {
 
 export function isInterruptedError(error) {
   return error instanceof TurnInterrupted || error?.name === 'TurnInterrupted'
-    || error?.code === 'TURN_INTERRUPTED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED' || error?.code === 'RUN_STALLED';
+    || error?.code === 'TURN_INTERRUPTED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED'
+    || error?.code === 'RUN_STALLED' || error?.code === 'RUN_LOOP_DETECTED';
 }
 
 export function recordRunOutcome(runnerId, {

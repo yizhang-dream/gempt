@@ -10,9 +10,9 @@ import { agyInstallPaths } from '../core/bundle-paths.mjs';
 import { probeLiveConsole, resolveLiveConsoleInfo, runDoctor } from '../core/cli-doctor.mjs';
 import { formatCodexHealthReport, runCodexHealthCheck } from '../core/codex-health.mjs';
 import {
-  createStyle, formatCliError, formatDoctorReport, formatGenericResult, formatMergeQueueResult, formatRootHelp,
-  formatRunLogs, formatRunReceipt, formatSwarmTasks, formatTimelineRow, formatUnifiedDiff, formatWorktreeApply,
-  formatWorktreeDiscard, formatWorktreeList, formatWorktreePrune, resolveOutputMode, supportsColor,
+  createStyle, formatCliError, formatDoctorReport, formatGenericResult, formatMergeQueueResult, formatRescuePlan,
+  formatRootHelp, formatRunLogs, formatRunReceipt, formatSwarmTasks, formatTimelineRow, formatUnifiedDiff,
+  formatWorktreeApply, formatWorktreeDiscard, formatWorktreeList, formatWorktreePrune, resolveOutputMode, supportsColor,
 } from '../core/cli-format.mjs';
 import { runWatch } from '../core/cli-watch.mjs';
 import { CLI_CHOICES, GEMPT_VERSION, getExecutionConfig, resolveSessionsDir } from '../core/config.mjs';
@@ -21,6 +21,7 @@ import { queryEconomistAnalytics } from '../core/economist-telemetry.mjs';
 import { readHostContext } from '../core/host-context.mjs';
 import { readRunCached, runLiveOperation } from '../core/live-service.mjs';
 import { handleTool, serveStdio } from '../core/mcp-server.mjs';
+import { buildRescuePlan } from '../core/rescue.mjs';
 import {
   ACTIVE_STATES, buildReplyCommand, buildWaitCommand, dispatchRun, interruptRun, listActiveRoster,
   pendingToolCalls, readRun, readWorkerContext, replyToolCall, stateEntries, steerRun,
@@ -56,7 +57,9 @@ const commands = {
   'codex-health': { account: string, force: flag, passive: flag, 'all-accounts': flag, proxy: string, 'cooldown-hours': string },
   'install-agy': { target: string, source: string, force: flag },
   run: { ...goalOptions, access: string, workspace: string, title: string, timeout: string, cli: string, cua: flag },
-  ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true } },
+  rescue: { cwd: string, cli: string, model: string, tier: string, workspace: string, goal: string, timeout: string,
+    'dry-run': flag, wait: flag, host: string, family: string },
+  ask: { ...goalOptions, 'max-output-tokens': string, file: { ...string, multiple: true }, mode: string, model: { ...string, multiple: true }, 'blind-review': flag },
   'restart-server': { force: flag },
   version: {},
   mcp: {},
@@ -97,7 +100,8 @@ const usages = {
   'codex-health': '[--passive] [--account EMAIL] [--all-accounts] [--force] [--proxy URL] [--cooldown-hours N]',
   'install-agy': '[--target PATH] [--source PATH] [--force]',
   run: `${goalUsage} [--access change|inspect] [--workspace inherit|share] [--title TITLE] [--timeout SECONDS|none|unlimited] [--cli CLI] [--cua]`,
-  ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N]`,
+  rescue: '[RUN_ID] [--cli CLI] [--model MODEL] [--tier TIER] [--goal TEXT] [--workspace inherit|share] [--cwd PATH] [--timeout SECONDS|none|unlimited] [--host ID] [--family FAMILY] [--dry-run] [--wait]',
+  ask: `${goalUsage} [--file PATH ...] [--max-output-tokens N] [--mode consult|consensus|challenge|codereview] [--model MODEL ...] [--blind-review]`,
   mcp: '',
   discover: '',
   ui: '[--print]',
@@ -384,7 +388,7 @@ function listManagedWorktrees({ repoPath, all = false, sessionsDir }) {
   const filterRepo = !all && repoPath ? gitTopLevel(resolvePath(repoPath)) : (!all ? gitTopLevel(process.cwd()) : null);
   let entries = [];
   try {
-    entries = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== 'branches');
+    entries = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== 'branches' && e.name !== '.discarded');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -577,7 +581,7 @@ async function main([command, ...args]) {
   const sizes = {
     tier: [0, 1], sandbox: [0, 1], effort: [0, 1], steer: [2], interrupt: [1], status: [0, 1],
     'reply-tool': [1, 2, 3], 'prune-worktrees': [0, 1], worktree: [1, 2],
-    board: [1, 2], swarm: [1, 2], workflow: [1, 2], logs: [1],
+    board: [1, 2], swarm: [1, 2], workflow: [1, 2], logs: [1], rescue: [0, 1],
   };
   if (!(sizes[command] || [0]).includes(positionals.length)) throw new Error(`Unexpected arguments for gempt ${command}.`);
   if (command === 'version') {
@@ -710,9 +714,57 @@ async function main([command, ...args]) {
       else console.log(formatRunReceipt(payload, { color }));
       return Number(state !== 'finished' || verify_status === 'failed' || ['failed', 'unverified'].includes(verification?.status));
     }
+    case 'rescue': {
+      const cliChoice = choose(values.cli, CLI_CHOICES, '--cli');
+      const tierChoice = choose(values.tier, TIER_ORDER, '--tier');
+      const familyChoice = choose(values.family, ['hydrogen', 'neon', 'carbon'], '--family');
+      const workspaceChoice = choose(values.workspace, ['inherit', 'share'], '--workspace');
+      const timeoutSec = parseTimeout(values.timeout);
+      const dryRun = Boolean(values['dry-run']);
+      const plan = buildRescuePlan({
+        runId: value || '',
+        sessionsDir,
+        cwd: values.cwd ? resolvePath(values.cwd) : process.cwd(),
+        extraGoal: values.goal || '',
+        cli: cliChoice,
+        model: values.model || undefined,
+        tier: tierChoice,
+        workspace: workspaceChoice,
+        timeoutSec,
+        hostConversationId: values.host || undefined,
+        geminiFamily: familyChoice,
+        dryRun,
+      });
+      if (dryRun) {
+        if (mode === 'json') printJson(plan);
+        else console.log(formatRescuePlan(plan, { color }));
+        return 0;
+      }
+      const runOpts = { configPath, waitSec: 0 };
+      const dispatched = (await tryDelegateDispatch(plan.dispatch_payload, runOpts))
+        ?? (await dispatchRun(plan.dispatch_payload, runOpts));
+      const rescueRun = {
+        run_id: dispatched.run_id,
+        session_id: dispatched.session_id,
+        state: dispatched.state,
+        cwd: dispatched.cwd,
+        worktree_path: dispatched.worktree_path ?? null,
+        ...(ACTIVE_STATES.has(dispatched.state) ? { wait_command: buildWaitCommand(dispatched.run_id) } : {}),
+      };
+      const out = { ...plan, rescue_run: rescueRun };
+      if (values.wait && dispatched.run_id && ACTIVE_STATES.has(dispatched.state)) {
+        return runWait([dispatched.run_id, ...(mode === 'json' ? ['--json'] : [])], { command: 'gempt wait', sessionsDir });
+      }
+      if (mode === 'json') printJson(out);
+      else console.log(formatRescuePlan(out, { color }));
+      return ACTIVE_STATES.has(dispatched.state) || dispatched.state === 'finished' ? 0 : 1;
+    }
     case 'ask': {
       const args = await goalArgs(values, ['chore', ...TIER_ORDER]);
       const response = await handleTool('gpt_ask', { ...args, file_paths: values.file,
+        ...(values.mode ? { mode: values.mode } : {}),
+        ...(values.model?.length ? { models: values.model } : {}),
+        ...(values['blind-review'] ? { blind_review: true } : {}),
         max_output_tokens: values['max-output-tokens'] === undefined ? undefined : Number(values['max-output-tokens']) }, process.env, { configPath });
       console.log(response.content[0].text);
       if (response.isError) console.error(usage(command));

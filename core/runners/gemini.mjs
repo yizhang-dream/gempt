@@ -304,6 +304,12 @@ export const geminiRunner = {
     });
     await rlClosed;
 
+    const guardErr = journal.getGuardError?.();
+    if (guardErr) {
+      if (stderr.trim()) journal.recordStderr(stderr);
+      journal.finish('interrupted', guardErr.message);
+      throw guardErr;
+    }
     if (isRunInterruptRequested(journal.directory)) {
       if (stderr.trim()) journal.recordStderr(stderr);
       journal.finish('interrupted', 'Gemini turn interrupted.');

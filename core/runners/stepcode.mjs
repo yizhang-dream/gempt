@@ -155,7 +155,9 @@ async function runJsonTurn(options) {
       return runJsonAttempt(active);
     }, { signal: active.ctx.signal });
   } catch (error) {
-    const isGuardError = error?.code === 'RUN_STALLED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
+    const isGuardError = error?.code === 'RUN_STALLED'
+      || error?.code === 'RUN_LOOP_DETECTED'
+      || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
     if (!(error instanceof TurnInterrupted) && !isGuardError && !isRunInterruptRequested(active.journal.directory)) {
       active.journal.finish('failed', error.message);
     }

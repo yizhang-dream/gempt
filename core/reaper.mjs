@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { hookStatePath, readJsonSafe, resolveSessionsDir } from './config.mjs';
 import { listActiveRunRecords, listRecentSourceCwds, runStoreEnabled, syncRunIndexWithDisk } from './run-store.mjs';
@@ -97,9 +97,9 @@ async function releaseWorkerStatus(record, options) {
     return;
   }
   if (!record.swarm_id || !record.swarm_agent) return;
-  const { onWorkerTurnFinished } = await import('./swarm-engine.mjs');
+  const { onWorkerTurnFinished, routeBoardDeliveries } = await import('./swarm-engine.mjs');
   const file = join(options.sessionsDir, 'runs', record.run_id, 'state.json');
-  await onWorkerTurnFinished({
+  const turnRes = await onWorkerTurnFinished({
     swarmId: record.swarm_id, swarmAgent: record.swarm_agent, runId: record.run_id,
     sessionId: record.session_id, startedAt: record.started_at, outcome: record,
     result: record.result, error: record.error || REAP_ERROR, recovered: true,
@@ -110,6 +110,35 @@ async function releaseWorkerStatus(record, options) {
       if (latest) saveRun(file, { ...latest, ...boardStats }, { sessionsDir: options.sessionsDir });
     },
   });
+  // Synthetic [worker_died] alert so a waiting lead/coordinator wakes immediately instead of hanging.
+  // Skip killed/superseded workers and implicit solo wrappers.
+  if (!turnRes || turnRes.skipped || record.implicit_swarm_worker) return;
+  try {
+    const { getWorker, postBoardMessage } = await import('./swarm-bus.mjs');
+    const member = await getWorker(record.swarm_id, record.swarm_agent, { sessionsDir: options.sessionsDir });
+    const notifyTarget = member?.added_by && member.added_by !== record.swarm_agent ? member.added_by : 'coordinator';
+    const alert = await postBoardMessage(record.swarm_id, {
+      from: 'reaper',
+      kind: 'alert',
+      requestId: `worker-died/${record.run_id}`,
+      text: `@${notifyTarget} [worker_died] Worker ${record.swarm_agent} (run ${record.run_id}) died unexpectedly (${record.reap_reason || REAP_ERROR}).`,
+      meta: {
+        synthetic: true,
+        event: 'worker_died',
+        run_id: record.run_id,
+        agent: record.swarm_agent,
+        reap_reason: record.reap_reason || REAP_ERROR,
+      },
+    }, { sessionsDir: options.sessionsDir, skipRateLimit: true });
+    if (alert?.seq && notifyTarget !== 'coordinator') {
+      await routeBoardDeliveries(record.swarm_id, {
+        onlySeqs: [alert.seq],
+        sessionsDir: options.sessionsDir,
+        configPath: record.config_path || options.configPath,
+        env: options.env,
+      }).catch(() => {});
+    }
+  } catch { /* best-effort board alert */ }
 }
 
 async function sweepOrphanedWorkingRoster({ sessionsDir, configPath, env }) {
@@ -226,7 +255,9 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     return result;
   }
   const sources = new Set();
-  const processCandidate = async (runId) => {
+  const pendingDead = [];
+  let localProbed = 0;
+  const probeCandidate = (runId) => {
     const directory = join(runsDir, runId);
     const file = join(directory, 'state.json');
     try {
@@ -239,24 +270,9 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
         result.skipped_remote++;
         return;
       }
-      if (!deadReason(record, stat, settings)) return;
-      const reaped = withLockSync(join(directory, 'reconcile.lock'), () => {
-        const latest = JSON.parse(readFileSync(file, 'utf8'));
-        if (!ACTIVE_STATES.has(latest.state)) return null;
-        if (!settings.includeRemote && isRemoteRun(latest, settings)) return null;
-        const latestStat = statSync(file);
-        const reason = deadReason(latest, latestStat, settings);
-        if (!reason) return null;
-        const finishedAt = new Date(nowMs).toISOString();
-        const failed = normalizeTerminalRecord({
-          ...latest, state: 'failed', error: latest.error || REAP_ERROR, reap_reason: reason, finished_at: finishedAt, reaped_at: finishedAt,
-          progress: { ...latest.progress, phase: 'failed', updated_at: finishedAt },
-        }, { finishedAt });
-        saveRun(file, failed, { sessionsDir });
-        return failed;
-      });
-      if (!reaped) return;
-      result.reaped.push(reaped);
+      localProbed++;
+      const reason = deadReason(record, stat, settings);
+      if (reason) pendingDead.push({ runId, directory, file });
     } catch (error) {
       if (error.code === 'ENOENT') return;
       result.errors.push({ run_id: runId, error: error.message });
@@ -267,7 +283,7 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     for (const cwd of listRecentSourceCwds({ sessionsDir, limit: 64 }) || []) sources.add(cwd);
     for (const record of listActiveRunRecords({ sessionsDir }) || []) {
       if (!/^[a-f0-9]{32}$/.test(record?.run_id || '')) continue;
-      await processCandidate(record.run_id);
+      probeCandidate(record.run_id);
     }
   } else {
     let entries;
@@ -278,7 +294,71 @@ export async function reapDeadLocalRuns(options = /** @type {Record<string, any>
     }
     for (const entry of entries) {
       if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
-      await processCandidate(entry.name);
+      probeCandidate(entry.name);
+    }
+  }
+
+  // Mass-false-kill circuit breaker with 2-sweep confirmation:
+  // If >=5 local runs AND >50% of probed local runs simultaneously appear dead in a single sweep
+  // (e.g. host freeze / transient /proc glitch), hold off on sweep 1 and persist a confirmation marker.
+  // If the same runs are still dead after massKillConfirmMs (default 20s) on a subsequent sweep (e.g.
+  // real host reboot/crash), confirm and reap them so recovery is never permanently wedged.
+  const massKillEnabled = options.massKillBreaker !== false;
+  const massKillMinDead = Number.isFinite(Number(options.massKillMinDead)) && Number(options.massKillMinDead) > 0
+    ? Math.trunc(Number(options.massKillMinDead)) : 5;
+  const massKillRatio = Number.isFinite(Number(options.massKillRatio)) && Number(options.massKillRatio) > 0
+    ? Number(options.massKillRatio) : 0.5;
+  const massKillConfirmMs = Number.isFinite(Number(options.massKillConfirmMs)) && Number(options.massKillConfirmMs) >= 0
+    ? Number(options.massKillConfirmMs) : 20_000;
+  const breakerFile = join(sessionsDir, '.reaper-breaker.json');
+  const rawMassKill = massKillEnabled && pendingDead.length >= massKillMinDead && pendingDead.length > localProbed * massKillRatio;
+  let breakerTripped = false;
+  if (rawMassKill) {
+    const deadIds = pendingDead.map((d) => d.runId).sort();
+    const prev = readJsonSafe(breakerFile);
+    const prevSet = new Set(Array.isArray(prev?.run_ids) ? prev.run_ids : []);
+    const overlap = deadIds.filter((id) => prevSet.has(id)).length;
+    const confirmed = prev && Number.isFinite(prev.first_seen_ms)
+      && (nowMs - prev.first_seen_ms) >= massKillConfirmMs
+      && overlap >= Math.ceil(deadIds.length * 0.5);
+    if (confirmed) {
+      result.mass_kill_confirmed = true;
+      try { rmSync(breakerFile, { force: true }); } catch { /* ignore */ }
+    } else {
+      breakerTripped = true;
+      result.mass_kill_breaker_tripped = true;
+      result.mass_kill_skipped = pendingDead.length;
+      if (!prev || overlap < Math.ceil(deadIds.length * 0.5)) {
+        try { atomicJson(breakerFile, { first_seen_ms: nowMs, run_ids: deadIds }); } catch { /* ignore */ }
+      }
+    }
+  } else {
+    try { rmSync(breakerFile, { force: true }); } catch { /* ignore */ }
+  }
+  if (!breakerTripped) {
+    for (const { runId, directory, file } of pendingDead) {
+      try {
+        const reaped = withLockSync(join(directory, 'reconcile.lock'), () => {
+          const latest = JSON.parse(readFileSync(file, 'utf8'));
+          // Completed/terminal states are strictly absorbing: never overwrite a finished run.
+          if (!ACTIVE_STATES.has(latest.state)) return null;
+          if (!settings.includeRemote && isRemoteRun(latest, settings)) return null;
+          const latestStat = statSync(file);
+          const reason = deadReason(latest, latestStat, settings);
+          if (!reason) return null;
+          const finishedAt = new Date(nowMs).toISOString();
+          const failed = normalizeTerminalRecord({
+            ...latest, state: 'failed', error: latest.error || REAP_ERROR, reap_reason: reason, finished_at: finishedAt, reaped_at: finishedAt,
+            progress: { ...latest.progress, phase: 'failed', updated_at: finishedAt },
+          }, { finishedAt });
+          saveRun(file, failed, { sessionsDir });
+          return failed;
+        });
+        if (reaped) result.reaped.push(reaped);
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        result.errors.push({ run_id: runId, error: error.message });
+      }
     }
   }
   for (const reaped of result.reaped) {

@@ -56,7 +56,9 @@ export async function runRpcTurn(options) {
       return runRpcAttempt(active);
     }, { signal: options.ctx.signal });
   } catch (error) {
-    const isGuardError = error?.code === 'RUN_STALLED' || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
+    const isGuardError = error?.code === 'RUN_STALLED'
+      || error?.code === 'RUN_LOOP_DETECTED'
+      || error?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED';
     if (!(error instanceof TurnInterrupted) && !isGuardError && !isRunInterruptRequested(active.journal.directory)) {
       active.journal.finish('failed', error.message);
     }
@@ -391,7 +393,9 @@ async function runRpcAttempt({ runner, ctx, journal, args, childEnv, fork = null
     duplex.rejectPending(effectiveError);
     if (!promptSent && !guardErr) return { fallback: true };
     if (stderr.trim()) journal.recordStderr(stderr);
-    if (effectiveError?.code === 'RUN_STALLED' || effectiveError?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED') {
+    if (effectiveError?.code === 'RUN_STALLED'
+      || effectiveError?.code === 'RUN_LOOP_DETECTED'
+      || effectiveError?.code === 'FRESH_TOKEN_BUDGET_EXCEEDED') {
       journal.finish('interrupted', effectiveError.message);
       throw effectiveError;
     }

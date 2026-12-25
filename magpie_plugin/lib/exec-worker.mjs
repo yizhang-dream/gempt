@@ -252,7 +252,7 @@ async function runWorkerPacket(activePacket) {
     const interrupted = isInterruptedError(err);
     if (!interrupted || err?.stderr || err?.detail) diagnose(`exec-worker: ${err?.stack || err}`);
     outcome = { state: interrupted ? 'interrupted' : 'failed', error: String(err?.message || err),
-      ...(err?.code === 'RUN_STALLED' ? { code: err.code } : {}),
+      ...(err?.code === 'RUN_STALLED' || err?.code === 'RUN_LOOP_DETECTED' ? { code: err.code } : {}),
       ...(err?.budget_guard ? { budget_guard: err.budget_guard } : {}),
       ...(err?.remoteTurnUnconfirmed ? { remote_turn_unconfirmed: true, unconfirmed_at: new Date().toISOString() } : {}) };
   } finally { clearInterval(watchParent); }

@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolvePath, withinPath } from './state.mjs';
 
 export const MAX_HOOK_OUTPUT_BYTES = 8192;
@@ -73,15 +73,64 @@ export function computePortOffset(sessionId, { base = 10, span = 990 } = /** @ty
   return safeBase + (value % safeSpan);
 }
 
+function readWorktreeIncludeList(repo) {
+  const includePath = join(repo, '.worktreeinclude');
+  if (!existsSync(includePath)) return [];
+  try {
+    return readFileSync(includePath, 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'));
+  } catch {
+    return [];
+  }
+}
+
+function isGitIgnored(repoDir, relPath, env = process.env, { isDir = false } = {}) {
+  const cleanEnv = Object.fromEntries(Object.entries(env || {}).filter(([key]) => !/^GIT_/i.test(key)));
+  const probe = isDir ? `${relPath.replace(/\/+$/, '')}/` : relPath;
+  const res = spawnSync('git', ['-C', repoDir, 'check-ignore', '-q', '--', probe], {
+    env: cleanEnv,
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'ignore'],
+  });
+  return !res.error && res.status === 0;
+}
+
+function withinRealRoot(candidate, root) {
+  if (!candidate || !root) return false;
+  if (process.platform === 'win32') {
+    return withinPath(candidate.toLowerCase(), root.toLowerCase());
+  }
+  return withinPath(candidate, root);
+}
+
+function deepestExistingRealpath(targetPath) {
+  let cur = targetPath;
+  while (cur) {
+    if (lstatSync(cur, { throwIfNoEntry: false })) {
+      try { return realpathSync(cur); } catch { return null; }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
 /**
  * Discover repo worktree bootstrap hooks in precedence order:
  * 1. `.gempt/worktree.json`
  * 2. `.cursor/worktrees.json`
  * 3. `.paradev/setup.local.sh`
+ * 4. `.worktreeinclude` (strict dual-side gitignored file inclusion)
  */
 export function discoverWorktreeHooks(sourceRepo) {
   if (!sourceRepo || typeof sourceRepo !== 'string') return null;
   const repo = resolvePath(sourceRepo);
+  const worktreeInclude = readWorktreeIncludeList(repo);
 
   const gemptPath = join(repo, '.gempt', 'worktree.json');
   if (existsSync(gemptPath)) {
@@ -95,6 +144,8 @@ export function discoverWorktreeHooks(sourceRepo) {
       setup: normalizeCommandList(cfg.setup),
       teardown: normalizeCommandList(cfg.teardown),
       copy_files: normalizeStringList(cfg.copy_files),
+      include_files: worktreeInclude,
+      allow_unignored_copy: cfg.allow_unignored_copy === true,
       env: normalizeEnvMap(cfg.env),
       timeout_ms: timeoutMs,
     };
@@ -112,6 +163,8 @@ export function discoverWorktreeHooks(sourceRepo) {
       setup: normalizeCommandList(setupRaw),
       teardown: normalizeCommandList(teardownRaw),
       copy_files: normalizeStringList(cfg.copy_files),
+      include_files: worktreeInclude,
+      allow_unignored_copy: cfg.allow_unignored_copy === true,
       env: normalizeEnvMap(cfg.env),
       timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
     };
@@ -128,6 +181,22 @@ export function discoverWorktreeHooks(sourceRepo) {
       setup: [`sh ${quote(paradevPath)}`],
       teardown: [],
       copy_files: [],
+      include_files: worktreeInclude,
+      allow_unignored_copy: false,
+      env: {},
+      timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+    };
+  }
+
+  if (worktreeInclude.length) {
+    return {
+      source: 'worktreeinclude',
+      config_path: join(repo, '.worktreeinclude'),
+      setup: [],
+      teardown: [],
+      copy_files: [],
+      include_files: worktreeInclude,
+      allow_unignored_copy: false,
       env: {},
       timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
     };
@@ -150,31 +219,108 @@ function buildHookEnv(baseEnv, configEnv, { sourceRepo, worktreeRoot, sessionId,
   };
 }
 
-function copyBootstrapFiles(sourceRepo, worktreeRoot, copyFiles) {
+function copyBootstrapFiles(sourceRepo, worktreeRoot, copyFiles, {
+  includeFiles = [],
+  allowUnignoredCopy = false,
+  env = process.env,
+} = /** @type {Record<string, any>} */ ({})) {
   const copied = [];
   const missing = [];
+  const blocked = [];
+  const seen = new Set();
   const resolvedSource = resolvePath(sourceRepo);
   const resolvedTarget = resolvePath(worktreeRoot);
-  for (const rel of copyFiles) {
-    const cleaned = rel.replaceAll('\\', '/').replace(/^\.\//, '');
+  let realSourceRoot = resolvedSource;
+  let realTargetRoot = resolvedTarget;
+  try { realSourceRoot = realpathSync(resolvedSource); } catch { /* fallback */ }
+  try { realTargetRoot = realpathSync(resolvedTarget); } catch { /* fallback */ }
+
+  // Merge copy_files and .worktreeinclude; if a path appears in .worktreeinclude it ALWAYS keeps strictDualIgnore.
+  const planByPath = new Map();
+  for (const rel of (Array.isArray(copyFiles) ? copyFiles : [])) {
+    const cleaned = String(rel || '').replaceAll('\\', '/').replace(/^\.\//, '');
     if (!cleaned || isAbsolute(cleaned) || cleaned.split('/').includes('..')) {
       throw new Error(`Invalid worktree copy_files path (must be relative inside repository): ${rel}`);
     }
+    planByPath.set(cleaned, { cleaned, strictDualIgnore: false });
+  }
+  for (const rel of (Array.isArray(includeFiles) ? includeFiles : [])) {
+    const cleaned = String(rel || '').replaceAll('\\', '/').replace(/^\/+/, '').replace(/^\.\//, '');
+    if (!cleaned || cleaned.split('/').includes('..')) {
+      blocked.push({ path: String(rel || ''), reason: 'invalid_path' });
+      continue;
+    }
+    const prev = planByPath.get(cleaned);
+    planByPath.set(cleaned, { cleaned, strictDualIgnore: true, fromCopy: Boolean(prev) });
+  }
+
+  for (const { cleaned, strictDualIgnore } of planByPath.values()) {
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
     const src = resolve(resolvedSource, cleaned);
     const dst = resolve(resolvedTarget, cleaned);
     if (!withinPath(src, resolvedSource) || !withinPath(dst, resolvedTarget)) {
-      throw new Error(`Worktree copy_files path escapes repository boundary: ${rel}`);
+      if (strictDualIgnore) {
+        blocked.push({ path: cleaned, reason: 'path_escape' });
+        continue;
+      }
+      throw new Error(`Worktree copy_files path escapes repository boundary: ${cleaned}`);
     }
     const stat = lstatSync(src, { throwIfNoEntry: false });
     if (!stat) {
       missing.push(cleaned);
       continue;
     }
+    // Symlink-escape guard: always resolve full realpath (catches both leaf and intermediate directory symlinks).
+    let realSrc = '';
+    try { realSrc = realpathSync(src); } catch { realSrc = ''; }
+    if (!realSrc || !withinRealRoot(realSrc, realSourceRoot)) {
+      blocked.push({ path: cleaned, reason: 'symlink_escape' });
+      continue;
+    }
+    const realDstAncestor = deepestExistingRealpath(dst);
+    if (!realDstAncestor || !withinRealRoot(realDstAncestor, realTargetRoot)) {
+      blocked.push({ path: cleaned, reason: 'target_symlink_escape' });
+      continue;
+    }
+    const resolvedStat = lstatSync(realSrc, { throwIfNoEntry: false });
+    const isDir = Boolean(resolvedStat?.isDirectory());
+    // Dual-side .gitignore secret guard:
+    // - `.worktreeinclude` entries ALWAYS require gitignore in BOTH source and target worktree.
+    // - `copy_files` entries that are gitignored in source must ALSO be gitignored in target unless allowUnignoredCopy.
+    if (strictDualIgnore || !allowUnignoredCopy) {
+      const ignoredInSource = isGitIgnored(resolvedSource, cleaned, env, { isDir });
+      const ignoredInTarget = isGitIgnored(resolvedTarget, cleaned, env, { isDir });
+      if (strictDualIgnore && (!ignoredInSource || !ignoredInTarget)) {
+        blocked.push({ path: cleaned, reason: !ignoredInSource ? 'not_ignored_in_source' : 'not_ignored_in_target' });
+        continue;
+      }
+      if (!strictDualIgnore && ignoredInSource && !ignoredInTarget) {
+        blocked.push({ path: cleaned, reason: 'not_ignored_in_target' });
+        continue;
+      }
+    }
     mkdirSync(dirname(dst), { recursive: true });
-    cpSync(src, dst, { recursive: true, force: true });
+    cpSync(src, dst, {
+      recursive: true,
+      force: true,
+      filter: (itemSrc) => {
+        try {
+          const realItem = realpathSync(itemSrc);
+          if (!withinRealRoot(realItem, realSourceRoot)) {
+            blocked.push({ path: `${cleaned}/${basename(itemSrc)}`, reason: 'nested_symlink_escape' });
+            return false;
+          }
+          return true;
+        } catch {
+          blocked.push({ path: `${cleaned}/${basename(itemSrc)}`, reason: 'nested_symlink_escape' });
+          return false;
+        }
+      },
+    });
     copied.push(cleaned);
   }
-  return { copied, missing };
+  return { copied, missing, blocked };
 }
 
 function runHookCommands(commands, { cwd, env, timeoutMs }) {
@@ -210,13 +356,17 @@ function runHookCommands(commands, { cwd, env, timeoutMs }) {
 export function runWorktreeSetupHooks(sourceRepo, worktreeRoot, sessionId, { env = process.env } = /** @type {Record<string, any>} */ ({})) {
   const portOffset = computePortOffset(sessionId);
   if (['1', 'true', 'yes'].includes(String(env.GEMPT_SKIP_WORKTREE_HOOKS ?? '').trim().toLowerCase())) {
-    return { ok: true, skipped: true, source: null, config_path: null, port_offset: portOffset, copied_files: [], missing_files: [], steps: [], failed_step: null, error: null };
+    return { ok: true, skipped: true, source: null, config_path: null, port_offset: portOffset, copied_files: [], missing_files: [], blocked_files: [], steps: [], failed_step: null, error: null };
   }
   const config = discoverWorktreeHooks(sourceRepo);
   if (!config) {
-    return { ok: true, skipped: false, source: null, config_path: null, port_offset: portOffset, copied_files: [], missing_files: [], steps: [], failed_step: null, error: null };
+    return { ok: true, skipped: false, source: null, config_path: null, port_offset: portOffset, copied_files: [], missing_files: [], blocked_files: [], steps: [], failed_step: null, error: null };
   }
-  const { copied, missing } = copyBootstrapFiles(sourceRepo, worktreeRoot, config.copy_files);
+  const { copied, missing, blocked } = copyBootstrapFiles(sourceRepo, worktreeRoot, config.copy_files, {
+    includeFiles: config.include_files || [],
+    allowUnignoredCopy: config.allow_unignored_copy === true,
+    env,
+  });
   const hookEnv = buildHookEnv(env, config.env, {
     sourceRepo: resolvePath(sourceRepo),
     worktreeRoot: resolvePath(worktreeRoot),
@@ -236,6 +386,7 @@ export function runWorktreeSetupHooks(sourceRepo, worktreeRoot, sessionId, { env
     port_offset: portOffset,
     copied_files: copied,
     missing_files: missing,
+    blocked_files: blocked,
     steps: ran.steps,
     failed_step: ran.failed_step || null,
     error: ran.failed_step

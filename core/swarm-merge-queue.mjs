@@ -6,7 +6,7 @@ import { readRun } from './runs.mjs';
 import { resolvePath } from './state.mjs';
 import { openSwarmDbAtPath, postBoardMessage, resolveSwarmDbPath, validateSwarmId } from './swarm-bus.mjs';
 import { completeSwarmTask, listSwarmTasks, resolveTaskDbPath, topologicalSortTasks } from './swarm-tasks.mjs';
-import { applyShareWorktree } from './worktrees.mjs';
+import { applyShareWorktree, predictWorktreeMergeConflicts } from './worktrees.mjs';
 
 const MAX_FAILURE_DETAIL_CHARS = 600;
 
@@ -71,6 +71,85 @@ function resolveTaskWorktreePath(task, sessionsDir) {
     }
   }
   return null;
+}
+
+function reorderCleanFirstWithinDag(orderedTasks, conflictTaskIds) {
+  if (!conflictTaskIds.size || orderedTasks.length <= 1) return orderedTasks;
+  const byId = new Map(orderedTasks.map((t) => [t.id, t]));
+  const inDegree = new Map();
+  const dependents = new Map();
+  for (const t of orderedTasks) {
+    inDegree.set(t.id, 0);
+    dependents.set(t.id, []);
+  }
+  for (const t of orderedTasks) {
+    for (const dep of t.depends_on || []) {
+      if (!byId.has(dep)) continue;
+      inDegree.set(t.id, (inDegree.get(t.id) || 0) + 1);
+      dependents.get(dep).push(t.id);
+    }
+  }
+  const idxMap = new Map(orderedTasks.map((t, i) => [t.id, i]));
+  const ready = orderedTasks.filter((t) => inDegree.get(t.id) === 0);
+  const out = [];
+  while (ready.length) {
+    // Prefer conflict-free tasks before conflicted ones while preserving topological order & stability.
+    ready.sort((a, b) => {
+      const ca = conflictTaskIds.has(a.id) ? 1 : 0;
+      const cb = conflictTaskIds.has(b.id) ? 1 : 0;
+      if (ca !== cb) return ca - cb;
+      return (idxMap.get(a.id) ?? 0) - (idxMap.get(b.id) ?? 0);
+    });
+    const next = ready.shift();
+    out.push(next);
+    for (const depId of dependents.get(next.id) || []) {
+      const deg = (inDegree.get(depId) || 1) - 1;
+      inDegree.set(depId, deg);
+      if (deg === 0) ready.push(byId.get(depId));
+    }
+  }
+  return out.length === orderedTasks.length ? out : orderedTasks;
+}
+
+function buildPreflightReport(orderedTasks, targetCwd, resolvedSessionsDir, { env, includeUntracked }) {
+  const tasks = [];
+  const conflictTaskIds = new Set();
+  const fileOwners = new Map();
+  for (const task of orderedTasks) {
+    const wtPath = resolveTaskWorktreePath(task, resolvedSessionsDir);
+    if (!wtPath || !existsSync(wtPath)) {
+      tasks.push({ task_id: task.id, has_conflicts: false, conflicts: [], touched_files: [], skipped: 'missing_worktree' });
+      continue;
+    }
+    try {
+      const pred = predictWorktreeMergeConflicts(wtPath, targetCwd, { env, includeUntracked });
+      if (pred.has_conflicts) conflictTaskIds.add(task.id);
+      for (const file of pred.touched_files || []) {
+        if (!fileOwners.has(file)) fileOwners.set(file, []);
+        fileOwners.get(file).push(task.id);
+      }
+      tasks.push({
+        task_id: task.id,
+        has_conflicts: pred.has_conflicts,
+        conflicts: pred.conflicts,
+        touched_files: pred.touched_files,
+        mode: pred.mode,
+      });
+    } catch (err) {
+      tasks.push({ task_id: task.id, has_conflicts: false, conflicts: [], touched_files: [], error: trimDetail(err?.message || String(err), 200) });
+    }
+  }
+  const pairwiseOverlaps = [];
+  for (const [file, owners] of fileOwners) {
+    if (owners.length > 1) pairwiseOverlaps.push({ file, task_ids: owners });
+  }
+  return {
+    clean_count: tasks.filter((t) => !t.has_conflicts && !t.skipped && !t.error).length,
+    conflict_count: conflictTaskIds.size,
+    conflict_task_ids: [...conflictTaskIds],
+    pairwise_overlaps: pairwiseOverlaps,
+    tasks,
+  };
 }
 
 export async function runSwarmMergeQueue({
@@ -139,7 +218,9 @@ export async function runSwarmMergeQueue({
       }
     }
 
-    const ordered = topologicalSortTasks(candidates);
+    const topoOrdered = topologicalSortTasks(candidates);
+    const preflight = buildPreflightReport(topoOrdered, targetCwd, resolvedSessionsDir, { env, includeUntracked });
+    const ordered = reorderCleanFirstWithinDag(topoOrdered, new Set(preflight.conflict_task_ids));
     const results = [];
     const dryRunPassedIds = new Set();
 
@@ -388,6 +469,7 @@ export async function runSwarmMergeQueue({
       three_way: Boolean(threeWay),
       verify_cmd: verifyCmd || null,
       order: ordered.map((t) => t.id),
+      preflight,
       aborted,
       abort_reason: abortReason,
       summary: {

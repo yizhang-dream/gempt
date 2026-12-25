@@ -50,7 +50,7 @@ const cliPath = fileURLToPath(new URL('../bin/gempt.mjs', import.meta.url));
 
 test('MCP schema prefix supports direct model selection and fits its byte budget', () => {
   const contract = JSON.stringify(TOOLS.slice(0, 5), (key, value) => key === 'description' && typeof value === 'string' ? undefined : value);
-  assert.equal(createHash('sha256').update(contract).digest('hex'), '2a5767cf3a96db7f35f0906d350fc03bd9ce73dcc943066519e17c7c5af8c54d');
+  assert.equal(createHash('sha256').update(contract).digest('hex'), '850996c0ae88551ca0523ab4ac6afef38d1e90b048410b21270f0c782264d174');
   const hints = { gpt_run: ['run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)', "workspace='share'", 'gempt-wait --full <run_id>'],
     gpt_ask: ["tier='chore'"], gpt_ctl: ['sidecar://gempt/gempt_live/'], gpt_board: ['gempt-wait --board'] };
   for (const { name, description } of TOOLS) {

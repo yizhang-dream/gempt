@@ -391,6 +391,12 @@ export const claudeRunner = {
     });
     await forkRecorded;
 
+    const guardErr = journal.getGuardError?.();
+    if (guardErr) {
+      if (stderr.trim()) journal.recordStderr(stderr);
+      journal.finish('interrupted', guardErr.message);
+      throw guardErr;
+    }
     if (isRunInterruptRequested(journal.directory)) {
       if (stderr.trim()) journal.recordStderr(stderr);
       journal.finish('interrupted', 'Claude turn interrupted.');

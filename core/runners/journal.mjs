@@ -118,6 +118,10 @@ export function createRunJournal({
   const resolvedLimits = limits ?? record.limits;
   const { stallWarningSec, stallFails, autoInterruptFails } = configuredStallLimits(resolvedLimits);
   const autoInterruptIdleSec = Number(resolvedLimits?.auto_interrupt_idle_sec);
+  const parseRepeatLimit = (raw, fallback) => (raw != null && raw !== '' && Number.isFinite(Number(raw))
+    ? Math.max(0, Math.trunc(Number(raw))) : fallback);
+  const loopWarnRepeats = parseRepeatLimit(resolvedLimits?.loop_warn_repeats, 5);
+  const loopInterruptRepeats = parseRepeatLimit(resolvedLimits?.loop_interrupt_repeats, 8);
   const resolvedMaxFreshTokens = maxFreshTokens ?? record.max_fresh_tokens;
 
   const progress = {
@@ -130,14 +134,18 @@ export function createRunJournal({
     touched_files: [],
     token_usage: {},
     consecutive_failed_commands: 0,
+    consecutive_identical_commands: 0,
     last_progress_at: new Date(startMs).toISOString(),
     stall_warning: null,
     stall_warning_since: null,
+    loop_warning: null,
   };
 
   const messages = new Map();
   const commands = new Map();
   const touched = new Set();
+  let lastCommandSig = '';
+  const countedCommandIds = new Set();
   let usage = {};
   let lastWrite = 0;
   let lastProgress = startMs;
@@ -165,12 +173,18 @@ export function createRunJournal({
 
   const updateStallWarning = () => {
     const count = progress.consecutive_failed_commands;
+    const loopCount = progress.consecutive_identical_commands;
     const previous = progress.stall_warning;
+    progress.loop_warning = loopWarnRepeats > 0 && loopCount >= loopWarnRepeats
+      ? `Repeated identical command ${loopCount}x: ${lastCommandSig.slice(0, 120)}`
+      : null;
     progress.stall_warning = stallFails > 0 && count >= stallFails
       ? `${count} consecutive failed commands`
-      : stallWarningSec > 0 && Date.now() - lastProgress >= stallWarningSec * 1000
-        ? `No progress for at least ${stallWarningSec}s`
-        : null;
+      : progress.loop_warning
+        ? progress.loop_warning
+        : stallWarningSec > 0 && Date.now() - lastProgress >= stallWarningSec * 1000
+          ? `No progress for at least ${stallWarningSec}s`
+          : null;
     if (progress.stall_warning && !previous) {
       progress.stall_warning_since = new Date().toISOString();
     } else if (!progress.stall_warning && previous) {
@@ -320,6 +334,17 @@ export function createRunJournal({
       output: textOutput || prev.output || '',
     };
     commands.set(cmdId, next);
+    const cmdSig = next.command.trim().replace(/\s+/g, ' ').slice(0, 300);
+    if (cmdSig && !countedCommandIds.has(cmdId)) {
+      countedCommandIds.add(cmdId);
+      if (cmdSig === lastCommandSig) {
+        progress.consecutive_identical_commands += 1;
+      } else {
+        lastCommandSig = cmdSig;
+        progress.consecutive_identical_commands = 1;
+      }
+      updateStallWarning();
+    }
     if (Number.isInteger(next.exit_code) && !Number.isInteger(prevExitCode)) {
       if (next.exit_code === 0) {
         if (progress.consecutive_failed_commands) markProgress();
@@ -347,6 +372,11 @@ export function createRunJournal({
         new Error(`Run stalled after ${progress.consecutive_failed_commands} consecutive failed commands.`),
         { code: 'RUN_STALLED' },
       ));
+    } else if (loopInterruptRepeats > 0 && progress.consecutive_identical_commands >= loopInterruptRepeats && !guardError && !finished) {
+      triggerGuard(Object.assign(
+        new Error(`Run interrupted by tool-loop detector after repeating identical command ${progress.consecutive_identical_commands}x: ${cmdSig.slice(0, 120)}`),
+        { code: 'RUN_LOOP_DETECTED' },
+      ));
     }
   };
 
@@ -369,6 +399,8 @@ export function createRunJournal({
     progress.touched_files = [...touched].slice(-200);
     record.touched_files = [...touched];
     progress.consecutive_failed_commands = 0;
+    progress.consecutive_identical_commands = 0;
+    lastCommandSig = '';
     markProgress();
     updateStallWarning();
     emit('item/completed', {

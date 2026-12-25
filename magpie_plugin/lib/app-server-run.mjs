@@ -191,15 +191,26 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   completion.catch(() => {});
   const progress = { phase: 'connecting', thread_id: threadId || null, turn_id: null, last_message: '',
     recent_commands: [], touched_files: [], token_usage: {}, consecutive_failed_commands: 0,
-    last_progress_at: new Date().toISOString(), stall_warning: null };
+    consecutive_identical_commands: 0, last_progress_at: new Date().toISOString(), stall_warning: null, loop_warning: null };
   const { stallWarningSec, stallFails, autoInterruptFails } = configuredStallLimits(limits);
+  const parseRepeatLimit = (raw, fallback) => (raw != null && raw !== '' && Number.isFinite(Number(raw))
+    ? Math.max(0, Math.trunc(Number(raw))) : fallback);
+  const loopWarnRepeats = parseRepeatLimit(limits?.loop_warn_repeats, 5);
+  const loopInterruptRepeats = parseRepeatLimit(limits?.loop_interrupt_repeats, 8);
+  const countedLoopCmdIds = new Set();
+  let lastLoopCmdSig = '';
   let lastProgress = Date.now();
   let lastMessage = '';
   let lastMessageId;
   function updateStallWarning() {
     const count = progress.consecutive_failed_commands;
+    const loopCount = progress.consecutive_identical_commands;
     const previous = progress.stall_warning;
+    progress.loop_warning = loopWarnRepeats > 0 && loopCount >= loopWarnRepeats
+      ? `Repeated identical command ${loopCount}x: ${lastLoopCmdSig.slice(0, 120)}`
+      : null;
     progress.stall_warning = count >= stallFails ? `${count} consecutive failed commands`
+      : progress.loop_warning ? progress.loop_warning
       : Date.now() - lastProgress >= stallWarningSec * 1000 ? `No progress for at least ${stallWarningSec}s` : null;
     return previous !== progress.stall_warning;
   }
@@ -218,6 +229,8 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
   function observeItem(entry) {
     if (entry.type === 'fileChange') {
       progress.consecutive_failed_commands = 0;
+      progress.consecutive_identical_commands = 0;
+      lastLoopCmdSig = '';
       markProgress();
     } else if (entry.type === 'agentMessage') {
       observeMessage(entry.id, entry.text);
@@ -233,18 +246,30 @@ export async function runAppServer({ configPath, env, runFile, sessionId, onIden
           markProgress();
         }
       }
-    } else if (entry.type === 'commandExecution' && Number.isInteger(entry.exitCode)
-      && !Number.isInteger(commands.get(entry.id)?.exit_code)) {
-      if (entry.exitCode === 0) {
-        if (progress.consecutive_failed_commands) markProgress();
-        progress.consecutive_failed_commands = 0;
-      } else progress.consecutive_failed_commands++;
+    } else if (entry.type === 'commandExecution') {
+      const cmdSig = String(entry.command || commands.get(entry.id)?.command || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+      if (cmdSig && entry.id && !countedLoopCmdIds.has(entry.id)) {
+        countedLoopCmdIds.add(entry.id);
+        if (cmdSig === lastLoopCmdSig) progress.consecutive_identical_commands += 1;
+        else { lastLoopCmdSig = cmdSig; progress.consecutive_identical_commands = 1; }
+      }
+      if (Number.isInteger(entry.exitCode) && !Number.isInteger(commands.get(entry.id)?.exit_code)) {
+        if (entry.exitCode === 0) {
+          if (progress.consecutive_failed_commands) markProgress();
+          progress.consecutive_failed_commands = 0;
+        } else progress.consecutive_failed_commands++;
+      }
     }
     updateStallWarning();
     const count = progress.consecutive_failed_commands;
+    const loopCount = progress.consecutive_identical_commands;
     const turnId = progress.turn_id || observedTurnId;
     if (autoInterruptFails > 0 && count >= autoInterruptFails && turnId && !terminal && !guardError && !aclError) {
       guardError = Object.assign(new Error(`Run stalled after ${count} consecutive failed commands.`), { code: 'RUN_STALLED' });
+      guardInterrupt = interruptAndConfirm(client, { threadId: progress.thread_id, turnId });
+      fail(guardError);
+    } else if (loopInterruptRepeats > 0 && loopCount >= loopInterruptRepeats && turnId && !terminal && !guardError && !aclError) {
+      guardError = Object.assign(new Error(`Run interrupted by tool-loop detector after repeating identical command ${loopCount}x: ${lastLoopCmdSig.slice(0, 120)}`), { code: 'RUN_LOOP_DETECTED' });
       guardInterrupt = interruptAndConfirm(client, { threadId: progress.thread_id, turnId });
       fail(guardError);
     }

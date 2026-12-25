@@ -63,6 +63,7 @@ export const TOOLS = [
       session_id: { type: 'string' },
       mode: { type: 'string', enum: ['consult', 'consensus', 'challenge', 'codereview'] },
       models: { type: 'array', items: { type: 'string' } },
+      blind_review: { type: 'boolean' },
     }, ['goal']),
   tool('gpt_ctl',
     'Inspect/steer/interrupt/reply runs. Panel: sidecar://gempt/gempt_live/',

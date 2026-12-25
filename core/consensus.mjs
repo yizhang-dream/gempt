@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { getSharedBreaker, isQuotaLimitError, modelBreakerKey } from './runners/circuit-breaker.mjs';
 import { estimateUsageCostUsd, roundUsd } from './pricing.mjs';
 import { normalizeUsage } from './token-usage.mjs';
@@ -273,7 +274,7 @@ function extractSectionBullets(text, headingPatterns, maxItems = 6) {
     const cleanedLine = line.replace(/\*\*/g, '');
     const isMarkdownHeading = /^#{1,4}\s+/.test(cleanedLine);
     const isLabeledHeader = !isMarkdownHeading
-      && /^(?:[-*]\s*)?(?:stance|position|confidence|key points?|findings?|risks?|trade-?offs?|recommendation|verdict|overall assessment|challenged assumptions?|edge cases?|failure modes?|blind spots?|stress-?test verdict)\s*:/i.test(cleanedLine);
+      && /^(?:[-*]\s*)?(?:stance|position|confidence|key points?|findings?|risks?(?:\s*[/&]\s*trade-?offs?)?|trade-?offs?|caveats?|recommendation|verdict|overall assessment|challenged assumptions?|edge cases?(?:\s*[/&]\s*failure modes?)?|failure modes?|blind spots?(?:\s*[/&]\s*counterexamples?)?|stress-?test verdict)\s*:/i.test(cleanedLine);
 
     if (isMarkdownHeading || isLabeledHeader) {
       let label = '';
@@ -544,25 +545,205 @@ function sumUsage(responses) {
   };
 }
 
+function proposalLabelForIndex(index) {
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  if (index < letters.length) return `Proposal ${letters[index]}`;
+  return `Proposal ${index + 1}`;
+}
+
+function escapeMdCell(value) {
+  return String(value ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+}
+
+export function buildClaimMap(succeeded, clusters, { labelFor = (model) => model, proposalFor = (_model) => '', dominantStance = '' } = {}) {
+  const keepClaims = [];
+  const challengeClaims = [];
+  const shiftClaims = [];
+  const exploreClaims = [];
+  const seenNormalized = [];
+
+  const isDuplicateClaim = (text) => {
+    const tokens = tokenizeForOverlap(text);
+    if (!tokens.size) return true;
+    for (const prev of seenNormalized) {
+      if (jaccardSimilarity(prev, tokens) >= 0.6) return true;
+    }
+    seenNormalized.push(tokens);
+    return false;
+  };
+
+  // 1. KEEP: corroborated claims supported by >= 2 models.
+  for (const cluster of clusters) {
+    if (cluster.models.length < 2) continue;
+    if (isDuplicateClaim(cluster.text)) continue;
+    const supporters = cluster.models.map((m) => labelFor(m));
+    const proposals = dedupeStrings(cluster.models.map((m) => proposalFor(m)).filter(Boolean));
+    keepClaims.push({
+      tag: 'keep',
+      claim: cluster.text,
+      supporters,
+      challengers: [],
+      proposals,
+    });
+  }
+
+  // 2. CHALLENGE: explicit risks, challenged assumptions, failure modes, and blind spots.
+  const challengeBucket = [];
+  for (const resp of succeeded) {
+    const op = resp.opinion || {};
+    const items = [
+      ...(op.challenged_assumptions || []),
+      ...(op.failure_modes || []),
+      ...(op.blind_spots || []),
+      ...(op.risks || []),
+    ];
+    for (const text of items) {
+      const clean = String(text || '').trim();
+      if (clean.length < 8) continue;
+      challengeBucket.push({ text: clean, model: resp.model });
+    }
+  }
+  const challengeClusters = [];
+  for (const item of challengeBucket) {
+    const tokens = tokenizeForOverlap(item.text);
+    if (!tokens.size) continue;
+    let matched = null;
+    for (const group of challengeClusters) {
+      if (jaccardSimilarity(group.tokens, tokens) >= 0.45) { matched = group; break; }
+    }
+    if (matched) {
+      if (!matched.models.includes(item.model)) matched.models.push(item.model);
+      if (item.text.length > matched.text.length) matched.text = item.text;
+    } else {
+      challengeClusters.push({ text: item.text, tokens, models: [item.model] });
+    }
+  }
+  for (const group of challengeClusters.sort((a, b) => b.models.length - a.models.length)) {
+    // If a challenge directly targets an existing KEEP claim, attach non-supporter challengers only.
+    const existingKeep = keepClaims.find((c) => jaccardSimilarity(tokenizeForOverlap(c.claim), group.tokens) >= 0.4);
+    if (existingKeep) {
+      for (const m of group.models) {
+        const lbl = labelFor(m);
+        if (!existingKeep.supporters.includes(lbl) && !existingKeep.challengers.includes(lbl)) {
+          existingKeep.challengers.push(lbl);
+        }
+      }
+    }
+    if (isDuplicateClaim(group.text)) continue;
+    challengeClaims.push({
+      tag: 'challenge',
+      claim: group.text,
+      supporters: [],
+      challengers: group.models.map((m) => labelFor(m)),
+      proposals: dedupeStrings(group.models.map((m) => proposalFor(m)).filter(Boolean)),
+    });
+  }
+
+  // 3. SHIFT: minority/divergent stance recommendations that would change the decision.
+  const stanceCounts = new Map();
+  const stanceWeights = new Map();
+  for (const resp of succeeded) {
+    const st = resp.opinion?.stance || 'neutral';
+    stanceCounts.set(st, (stanceCounts.get(st) || 0) + 1);
+    stanceWeights.set(st, (stanceWeights.get(st) || 0) + (resp.opinion?.confidence_score ?? 0.6));
+  }
+  if (stanceCounts.size > 1) {
+    const dominant = dominantStance
+      || [...stanceCounts.entries()].sort((a, b) => b[1] - a[1] || (stanceWeights.get(b[0]) || 0) - (stanceWeights.get(a[0]) || 0))[0]?.[0];
+    for (const resp of succeeded) {
+      const st = resp.opinion?.stance || 'neutral';
+      if (st === dominant) continue;
+      const rec = String(resp.opinion?.recommendation || '').trim();
+      const shiftText = rec ? `[${st}] ${rec}` : `Divergent stance '${st}' against dominant '${dominant}'.`;
+      if (isDuplicateClaim(shiftText)) continue;
+      shiftClaims.push({
+        tag: 'shift',
+        claim: shiftText,
+        supporters: [labelFor(resp.model)],
+        challengers: succeeded
+          .filter((other) => (other.opinion?.stance || 'neutral') === dominant)
+          .map((other) => labelFor(other.model)),
+        proposals: [proposalFor(resp.model)].filter(Boolean),
+      });
+    }
+  }
+
+  // 4. EXPLORE: unique single-model key points worth investigating further.
+  for (const cluster of clusters) {
+    if (cluster.models.length !== 1) continue;
+    if (isDuplicateClaim(cluster.text)) continue;
+    const model = cluster.models[0];
+    exploreClaims.push({
+      tag: 'explore',
+      claim: cluster.text,
+      supporters: [labelFor(model)],
+      challengers: [],
+      proposals: [proposalFor(model)].filter(Boolean),
+    });
+  }
+
+  // Reserve capacity for decision-changing SHIFT claims before capping total rows at 16.
+  const maxTotal = 16;
+  const reservedShift = shiftClaims.slice(0, Math.min(4, shiftClaims.length));
+  const remaining = maxTotal - reservedShift.length;
+  const keptAndChallenged = [
+    ...keepClaims.slice(0, Math.min(6, keepClaims.length)),
+    ...challengeClaims.slice(0, Math.min(6, challengeClaims.length)),
+  ];
+  const restPool = [
+    ...keepClaims.slice(6),
+    ...challengeClaims.slice(6),
+    ...exploreClaims,
+  ];
+  const body = [...keptAndChallenged, ...restPool].slice(0, Math.max(0, remaining));
+  const tagOrder = { keep: 0, challenge: 1, shift: 2, explore: 3 };
+  return [...body, ...reservedShift].sort((a, b) => (tagOrder[a.tag] ?? 9) - (tagOrder[b.tag] ?? 9));
+}
+
 export function synthesizeConsensus({
   mode = 'consensus',
   goal = '',
   responses = [],
   skipped = [],
   warnings = [],
+  blindReview = false,
 } = /** @type {Record<string, any>} */ ({})) {
   const cleanMode = normalizeConsultMode(mode);
+  const blind = Boolean(blindReview);
   const succeeded = responses.filter((r) => r.status === 'succeeded');
   const failed = responses.filter((r) => r.status === 'failed');
   const totalRequested = responses.length + skipped.length;
   const degraded = failed.length > 0 || skipped.length > 0;
 
+  const proposalLabels = {};
+  const modelToProposal = new Map();
+  // Assign deterministic blind labels; permute order by SHA-256(goal + model) when blind=true to avoid positional unmasking.
+  const allParticipantModels = dedupeStrings([
+    ...succeeded.map((r) => r.model),
+    ...failed.map((r) => r.model),
+    ...skipped.map((s) => s.model),
+  ]);
+  const orderedForLabels = blind
+    ? [...allParticipantModels].sort((a, b) => {
+        const ha = createHash('sha256').update(`${goal || ''}\0${a}`).digest('hex');
+        const hb = createHash('sha256').update(`${goal || ''}\0${b}`).digest('hex');
+        return ha.localeCompare(hb);
+      })
+    : allParticipantModels;
+  orderedForLabels.forEach((model, idx) => {
+    const label = proposalLabelForIndex(idx);
+    proposalLabels[label] = model;
+    modelToProposal.set(model, label);
+  });
+  const displayName = (model) => (blind ? (modelToProposal.get(model) || model) : model);
+  const proposalFor = (model) => modelToProposal.get(model) || '';
+
   const degradationParts = [];
   if (skipped.length > 0) {
-    degradationParts.push(`skipped ${skipped.length} model(s) due to open circuit breaker (${skipped.map((s) => `${s.model}: ${s.remaining_cooldown_sec}s cooldown`).join(', ')})`);
+    degradationParts.push(`skipped ${skipped.length} model(s) due to open circuit breaker (${skipped.map((s) => `${displayName(s.model)}: ${s.remaining_cooldown_sec}s cooldown`).join(', ')})`);
   }
   if (failed.length > 0) {
-    degradationParts.push(`${failed.length} model(s) failed (${failed.map((f) => `${f.model}: ${f.error}`).join('; ')})`);
+    degradationParts.push(`${failed.length} model(s) failed (${failed.map((f) => `${displayName(f.model)}: ${f.error}`).join('; ')})`);
   }
   const degradationNotice = degraded
     ? `Partial ${cleanMode} (${succeeded.length}/${totalRequested} models succeeded): ${degradationParts.join('; ')}.`
@@ -588,7 +769,9 @@ export function synthesizeConsensus({
     else agreementLevel = 'split';
   }
 
+  const dominantStance = nonZeroStances[0]?.[0] || 'neutral';
   const clusters = clusterPointsAcrossModels(succeeded);
+  const claimMap = buildClaimMap(succeeded, clusters, { labelFor: displayName, proposalFor, dominantStance });
   const agreements = [];
   const disagreements = [];
 
@@ -597,14 +780,14 @@ export function synthesizeConsensus({
   }
   for (const cluster of clusters) {
     if (cluster.models.length >= 2) {
-      agreements.push(`${cluster.text} (${cluster.models.join(', ')})`);
+      agreements.push(`${cluster.text} (${cluster.models.map(displayName).join(', ')})`);
     }
   }
 
   if (nonZeroStances.length > 1) {
     const splitSummary = nonZeroStances
       .map(([st, count]) => {
-        const who = succeeded.filter((r) => (r.opinion?.stance || 'neutral') === st).map((r) => r.model).join(', ');
+        const who = succeeded.filter((r) => (r.opinion?.stance || 'neutral') === st).map((r) => displayName(r.model)).join(', ');
         return `${st} (${count}: ${who})`;
       })
       .join(' vs ');
@@ -612,27 +795,26 @@ export function synthesizeConsensus({
   }
   for (const cluster of clusters) {
     if (succeeded.length >= 2 && cluster.models.length === 1) {
-      disagreements.push(`Unique to ${cluster.models[0]}: ${cluster.text}`);
+      disagreements.push(`Unique to ${displayName(cluster.models[0])}: ${cluster.text}`);
     }
   }
 
   const sortedByConfidence = [...succeeded].sort(
     (a, b) => (b.opinion?.confidence_score ?? 0) - (a.opinion?.confidence_score ?? 0),
   );
-  const dominantStance = nonZeroStances[0]?.[0] || 'neutral';
   const anchor = sortedByConfidence.find((r) => r.opinion?.stance === dominantStance) || sortedByConfidence[0];
 
   let recommendedVerdict = '';
   if (!succeeded.length) {
     recommendedVerdict = 'No models returned a valid response.';
   } else if (succeeded.length === 1) {
-    recommendedVerdict = `${anchor.opinion?.recommendation || anchor.text.slice(0, 240)} (single-model ${cleanMode} from ${anchor.model}, stance=${anchor.opinion?.stance}, confidence=${anchor.opinion?.confidence_label}).`;
+    recommendedVerdict = `${anchor.opinion?.recommendation || anchor.text.slice(0, 240)} (single-model ${cleanMode} from ${displayName(anchor.model)}, stance=${anchor.opinion?.stance}, confidence=${anchor.opinion?.confidence_label}).`;
   } else if (agreementLevel === 'unanimous') {
     recommendedVerdict = `Unanimous ${dominantStance} (${succeeded.length}/${succeeded.length} models): ${anchor.opinion?.recommendation || agreements[0] || ''}`.trim();
   } else if (agreementLevel === 'majority') {
     recommendedVerdict = `Majority ${dominantStance} (${nonZeroStances[0][1]}/${succeeded.length} models): ${anchor.opinion?.recommendation || ''}`.trim();
   } else {
-    recommendedVerdict = `Split decision across ${succeeded.length} models (no majority). Highest-confidence view (${anchor.model}, ${anchor.opinion?.stance}, ${anchor.opinion?.confidence_label}): ${anchor.opinion?.recommendation || ''}`.trim();
+    recommendedVerdict = `Split decision across ${succeeded.length} models (no majority). Highest-confidence view (${displayName(anchor.model)}, ${anchor.opinion?.stance}, ${anchor.opinion?.confidence_label}): ${anchor.opinion?.recommendation || ''}`.trim();
   }
 
   const codeReview = cleanMode === 'codereview' ? aggregateCodeReviewFindings(succeeded) : null;
@@ -664,6 +846,16 @@ export function synthesizeConsensus({
   }
   md.push(`### Recommended Verdict\n${recommendedVerdict}`);
 
+  if (claimMap.length) {
+    const rows = [
+      '### Claim Map',
+      '| Tag | Claim | Supporters | Challengers |',
+      '| :--- | :--- | :--- | :--- |',
+      ...claimMap.map((entry) => `| \`${entry.tag.toUpperCase()}\` | ${escapeMdCell(entry.claim)} | ${escapeMdCell(entry.supporters.join(', ') || '-')} | ${escapeMdCell(entry.challengers.join(', ') || '-')} |`),
+    ];
+    md.push(rows.join('\n'));
+  }
+
   if (agreements.length) {
     md.push(`### Agreements\n${agreements.slice(0, 8).map((item) => `- ${item}`).join('\n')}`);
   }
@@ -679,7 +871,7 @@ export function synthesizeConsensus({
       md.push('| :--- | :--- | :--- | :--- | :--- |');
       for (const f of codeReview.findings) {
         const safeSummary = f.summary.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-        md.push(`| ${f.severity.toUpperCase()} | ${f.category} | ${f.location || '-'} | ${f.corroborated_by.join(', ')} | ${safeSummary} |`);
+        md.push(`| ${f.severity.toUpperCase()} | ${f.category} | ${f.location || '-'} | ${f.corroborated_by.map(displayName).join(', ')} | ${safeSummary} |`);
       }
     } else {
       md.push('_No structured severity findings reported._');
@@ -699,17 +891,27 @@ export function synthesizeConsensus({
     }
   }
 
-  md.push('### Individual Model Responses');
-  for (const resp of responses) {
+  md.push(blind ? '### Individual Responses (Blind Review)' : '### Individual Model Responses');
+  const displayResponses = blind
+    ? [...responses].sort((a, b) => displayName(a.model).localeCompare(displayName(b.model)))
+    : responses;
+  for (const resp of displayResponses) {
     if (resp.status === 'succeeded') {
       const op = resp.opinion;
-      md.push(`#### ${resp.model} (${op.stance}, confidence=${op.confidence_label}${resp.elapsed_ms != null ? `, ${resp.elapsed_ms}ms` : ''})\n${resp.text}`);
+      md.push(`#### ${displayName(resp.model)} (${op.stance}, confidence=${op.confidence_label}${resp.elapsed_ms != null ? `, ${resp.elapsed_ms}ms` : ''})\n${resp.text}`);
     } else {
-      md.push(`#### ${resp.model} (FAILED)\nError: ${resp.error}`);
+      md.push(`#### ${displayName(resp.model)} (FAILED)\nError: ${resp.error}`);
     }
   }
   for (const skip of skipped) {
-    md.push(`#### ${skip.model} (SKIPPED — circuit breaker open)\n${skip.message}`);
+    const msg = blind ? `Skipped because shared circuit breaker is open (${skip.remaining_cooldown_sec}s remaining).` : skip.message;
+    md.push(`#### ${displayName(skip.model)} (SKIPPED — circuit breaker open)\n${msg}`);
+  }
+  if (blind && Object.keys(proposalLabels).length) {
+    const revealRows = Object.entries(proposalLabels)
+      .map(([label, model]) => `- **${label}**: \`${model}\``)
+      .join('\n');
+    md.push(`<details><summary>Blind Review Identity Key</summary>\n\n${revealRows}\n\n</details>`);
   }
 
   return {
@@ -724,6 +926,9 @@ export function synthesizeConsensus({
     stance_distribution: stanceDistribution,
     agreements,
     disagreements,
+    claim_map: claimMap,
+    proposal_labels: proposalLabels,
+    blind_review: blind,
     recommended_verdict: recommendedVerdict,
     ...(codeReview ? { findings: codeReview.findings, severity_counts: codeReview.severity_counts } : {}),
     ...(challengeSummary ? { challenge_summary: challengeSummary } : {}),
@@ -763,6 +968,8 @@ export async function runMultiModelConsultation({
   respectBreaker = true,
   pricingConfig = null,
   maxModels = DEFAULT_CONSENSUS_MAX_MODELS,
+  blindReview = false,
+  anonymous = false,
   signal = null,
 } = /** @type {Record<string, any>} */ ({})) {
   const cleanMode = normalizeConsultMode(mode);
@@ -882,6 +1089,7 @@ export async function runMultiModelConsultation({
     responses,
     skipped,
     warnings,
+    blindReview: Boolean(blindReview || anonymous),
   });
 
   return {

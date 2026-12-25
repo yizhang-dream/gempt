@@ -22,7 +22,7 @@ import { detectAvailableRunners } from './runners/registry.mjs';
 import { listActiveRoster } from './runs.mjs';
 import { resolvePath } from './state.mjs';
 import { resolveSwarmDbPath } from './swarm-bus.mjs';
-import { pruneWorktreeMetadata, worktreesRoot } from './worktrees.mjs';
+import { pruneWorktreeMetadata, sweepDiscardedWorktrees, worktreesRoot } from './worktrees.mjs';
 import { pidAlive } from '../magpie_plugin/lib/app-server-process.mjs';
 import { detectClients } from '../magpie_plugin/lib/backend.mjs';
 
@@ -928,7 +928,7 @@ export async function runDoctor({
   const orphanedWorktrees = [];
   try {
     for (const entry of readdirSync(wtRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === 'branches') continue;
+      if (!entry.isDirectory() || entry.name === 'branches' || entry.name === '.discarded') continue;
       totalWorktrees++;
       const wtPath = resolvePath(join(wtRoot, entry.name));
       if (!activeWtPaths.has(wtPath)) {
@@ -950,6 +950,7 @@ export async function runDoctor({
   const isManagedCodexHome = !explicitCodexHome || resolvePath(explicitCodexHome) === resolvePath(managedCodexHomeDir);
   const codexHomeBytesBefore = directoryBytes(codexHomeDir);
   const hookStateAuditBefore = pruneHookStateFiles(configDir, { nowMs, dryRun: true });
+  const discardedAuditBefore = sweepDiscardedWorktrees(env, { nowMs, dryRun: true });
   const stepHomeAuditBefore = pruneStepHomeCaches(resolvedSessionsDir, { nowMs, dryRun: true });
   const runLogsAuditBefore = pruneOldRunLogs(resolvedSessionsDir, { nowMs, dryRun: true });
   const codexTmpAuditBefore = isManagedCodexHome ? pruneCodexHomeTemps(codexHomeDir, { nowMs, dryRun: true }) : { scanned: 0, pruned: 0, freed_bytes: 0 };
@@ -1069,6 +1070,10 @@ export async function runDoctor({
       prunedMetadata = pruneWorktreeMetadata(cwd, env);
       if (prunedMetadata) fixesApplied.push(`Pruned dead Git worktree metadata in ${cwd}`);
     }
+    const sweptDiscarded = sweepDiscardedWorktrees(env, { nowMs, dryRun: false });
+    if (sweptDiscarded.removed > 0) {
+      fixesApplied.push(`Swept ${sweptDiscarded.removed} staged .discarded worktree dir(s)`);
+    }
 
     if (existsSync(runDbPath) && (compact || runsDbBytes >= AUTO_COMPACT_THRESHOLD_BYTES)) {
       try {
@@ -1112,7 +1117,7 @@ export async function runDoctor({
     `Disk footprint: sessions/runs ${formatBytes(effectiveRunsDirBytes)}${prunableRunsBytes > 0 ? ` (${formatBytes(prunableRunsBytes)} prunable)` : ''}, codex-home ${formatBytes(effectiveCodexHomeBytes)}${prunableCodexBytes > 0 ? ` (${formatBytes(prunableCodexBytes)} prunable >14d)` : ''}`,
     `Hook states & cursors: ${remainingHookStates} hook-state files (${hookStateAuditBefore.pruned - (hookStatePruned?.pruned || 0)} stale >14d), ${cursorTotal - fixedCursors} .fresh-cursors (${remainingCursors} stale >7d)`,
     `Temp & locks: ${remainingLocks} stale .lock, ${remainingStaleTemp} /tmp/gempt-* dir(s)${staleBindingsAudit.pruned.length - bindingsPrunedCount > 0 ? `, ${staleBindingsAudit.pruned.length - bindingsPrunedCount} stale conversation_bindings` : ''}`,
-    `Share worktrees: ${totalWorktrees} total (${orphanedWorktrees.length} inactive/orphaned)`,
+    `Share worktrees: ${totalWorktrees} total (${orphanedWorktrees.length} inactive/orphaned)${discardedAuditBefore.scanned > 0 ? `, ${discardedAuditBefore.scanned} staged in .discarded/` : ''}`,
     `Orphaned opencode serve: ${remainingOrphansCount}${remainingOrphansCount ? ` (~${opencodeOrphans.total_rss_mb} MB RSS)` : ''}${duplicateCodexServers.count > 1 ? ` · duplicate codex app-server processes: ${duplicateCodexServers.count}` : ''}`,
     ...(openCooldowns.length ? [`Active quota cooldowns: ${openCooldowns.map((c) => `${c.key} (${Math.ceil(c.remaining_ms / 1000)}s)`).join(', ')}`] : []),
   ];
@@ -1158,6 +1163,7 @@ export async function runDoctor({
       stale_locks: remainingLocks,
       worktrees_total: totalWorktrees,
       worktrees_orphaned: orphanedWorktrees.length,
+      worktrees_discarded: discardedAuditBefore.scanned,
       opencode_orphans: { ...opencodeOrphans, count: remainingOrphansCount },
       duplicate_codex_servers: duplicateCodexServers,
       open_cooldowns: openCooldowns,

@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { publishWorktree } from './publish-receipt.mjs';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { rm as rmAsync } from 'node:fs/promises';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { listActiveRoster } from './runs.mjs';
@@ -797,9 +798,178 @@ export function removeShareWorktree(sourceRepo, worktreeRoot, env = process.env,
   return removed;
 }
 
+export function parseClassicMergeTreeConflicts(stdout) {
+  const conflicts = new Set();
+  const lines = String(stdout || '').split(/\r?\n/);
+  let currentFile = null;
+  let headerKind = '';
+  let ourOid = '';
+  let theirOid = '';
+  let inConflictHeader = false;
+  for (const line of lines) {
+    const headerMatch = /^(changed in both|added in both|removed in local|removed in remote)\b/.exec(line);
+    if (headerMatch) {
+      inConflictHeader = true;
+      headerKind = headerMatch[1];
+      currentFile = null;
+      ourOid = '';
+      theirOid = '';
+      continue;
+    }
+    if (inConflictHeader) {
+      const stageMatch = /^\s+(base|our|their)\s+\d+\s+([0-9a-f]+)\s+(.+)$/.exec(line);
+      if (stageMatch) {
+        const [, side, oid, path] = stageMatch;
+        currentFile = path.trim();
+        if (side === 'our') ourOid = oid;
+        if (side === 'their') theirOid = oid;
+        // Delete/modify conflicts never emit <<<<<<< markers in classic merge-tree.
+        if (headerKind === 'removed in local' || headerKind === 'removed in remote') {
+          conflicts.add(currentFile);
+        } else if (headerKind === 'added in both' && ourOid && theirOid && ourOid !== theirOid) {
+          conflicts.add(currentFile);
+        }
+        continue;
+      }
+      if (/^Binary files\b.*\bdiffer$/.test(line) && currentFile) {
+        conflicts.add(currentFile);
+        continue;
+      }
+    }
+    if (inConflictHeader && currentFile && (line.startsWith('+<<<<<<<') || line.startsWith('<<<<<<<'))) {
+      conflicts.add(currentFile);
+      continue;
+    }
+    if (line && !line.startsWith(' ') && !line.startsWith('+') && !line.startsWith('-') && !line.startsWith('@')) {
+      inConflictHeader = false;
+      headerKind = '';
+      currentFile = null;
+      ourOid = '';
+      theirOid = '';
+    }
+  }
+  return [...conflicts].sort();
+}
+
+export function parseWriteTreeConflicts(stdout) {
+  const conflicts = new Set();
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (const line of lines) {
+    const stageMatch = /^\d+\s+[0-9a-f]+\s+[123]\t(.+)$/.exec(line);
+    if (stageMatch?.[1]) {
+      conflicts.add(stageMatch[1].trim());
+      continue;
+    }
+    const msgMatch = /^CONFLICT\s*\([^)]*\):.*?\bin\s+(.+)$/.exec(line);
+    if (msgMatch?.[1]) conflicts.add(msgMatch[1].trim());
+  }
+  return [...conflicts].sort();
+}
+
+function snapshotTreeWithTempIndex(repoDir, { includeUntracked = true, env = process.env } = {}) {
+  const tempIndex = join(tmpdir(), `gempt-predict-idx-${randomUUID()}`);
+  const extraEnv = { GIT_INDEX_FILE: tempIndex };
+  try {
+    // Seed from existing index if present so staged newly-added files survive when includeUntracked=false.
+    const realGitDir = gitPath(repoDir, '--git-dir', env);
+    const realIndex = realGitDir ? join(realGitDir, 'index') : '';
+    if (realIndex && lstatSync(realIndex, { throwIfNoEntry: false })?.isFile()) {
+      copyFileSync(realIndex, tempIndex);
+    } else {
+      const readRes = git(repoDir, ['read-tree', 'HEAD'], env, 30_000, undefined, extraEnv);
+      if (readRes.status !== 0) throw new Error(`read-tree failed: ${(readRes.stderr || readRes.stdout).trim()}`);
+    }
+    const addArgs = includeUntracked ? ['add', '-A'] : ['add', '-u'];
+    const addRes = git(repoDir, addArgs, env, 30_000, undefined, extraEnv);
+    if (addRes.status !== 0) throw new Error(`virtual index add failed: ${(addRes.stderr || addRes.stdout).trim()}`);
+    const wtRes = git(repoDir, ['write-tree'], env, 30_000, undefined, extraEnv);
+    if (wtRes.status !== 0 || !wtRes.stdout.trim()) throw new Error(`write-tree failed: ${(wtRes.stderr || wtRes.stdout).trim()}`);
+    return wtRes.stdout.trim();
+  } finally {
+    rmSync(tempIndex, { force: true });
+    rmSync(`${tempIndex}.lock`, { force: true });
+  }
+}
+
+/**
+ * Zero-side-effect three-way merge conflict predictor using `git merge-tree` and a temporary
+ * `GIT_INDEX_FILE` virtual tree snapshot. Supports both Git >=2.40 (`--write-tree --merge-base`)
+ * and Git <2.40 (classic 3-arg `git merge-tree <base> <ours> <theirs>`) without mutating working trees.
+ */
+export function predictWorktreeMergeConflicts(worktreePath, sourceCwd, {
+  env = process.env,
+  includeUntracked = true,
+} = /** @type {Record<string, any>} */ ({})) {
+  const target = shareWorktreeRoot(worktreePath, sourceCwd, env);
+  const resolvedSource = gitPath(resolvePath(sourceCwd), '--show-toplevel', env) || resolvePath(sourceCwd);
+  const baseRef = resolveWorktreeBaseOid(target, resolvedSource, env);
+  const baseTreeRes = git(resolvedSource, ['rev-parse', '--verify', `${baseRef}^{tree}`], env);
+  const oursHeadRes = git(resolvedSource, ['rev-parse', '--verify', 'HEAD'], env);
+  const oursTreeRes = git(resolvedSource, ['rev-parse', '--verify', 'HEAD^{tree}'], env);
+  if (baseTreeRes.status !== 0 || oursHeadRes.status !== 0 || oursTreeRes.status !== 0) {
+    throw new Error('Failed to resolve Git base/HEAD trees for conflict prediction.');
+  }
+  const baseTree = baseTreeRes.stdout.trim();
+  const oursHead = oursHeadRes.stdout.trim();
+  let oursTree = oursTreeRes.stdout.trim();
+  // Account for uncommitted edits in sourceCwd so preflight matches applyShareWorktree's live working tree.
+  const sourceDirty = dirtyPaths(resolvedSource, env);
+  if (sourceDirty.size > 0) {
+    oursTree = snapshotTreeWithTempIndex(resolvedSource, { includeUntracked: false, env });
+  }
+
+  const theirsTree = snapshotTreeWithTempIndex(target, { includeUntracked, env });
+  let touchedFiles = [];
+  const namesRes = git(resolvedSource, ['diff-tree', '-r', '--name-only', '-z', '--no-commit-id', baseTree, theirsTree], env);
+  if (namesRes.status === 0 && namesRes.stdout) {
+    touchedFiles = namesRes.stdout.split('\0').filter(Boolean);
+  }
+
+  if (theirsTree === baseTree) {
+    return { ok: true, has_conflicts: false, conflicts: [], touched_files: touchedFiles, base_ref: baseRef, theirs_tree: theirsTree, mode: 'noop', changed: false };
+  }
+
+  const oursArg = sourceDirty.size > 0 ? oursTree : oursHead;
+  const modern = git(resolvedSource, ['merge-tree', '--write-tree', `--merge-base=${baseRef}`, oursArg, theirsTree], env, 30_000);
+  const modernUnsupported = modern.status !== 0 && modern.status !== 1
+    && /unknown option|usage:\s*git merge-tree\s+<base-tree>/i.test(`${modern.stderr || ''}\n${modern.stdout || ''}`);
+  if (!modernUnsupported && (modern.status === 0 || modern.status === 1)) {
+    const conflicts = modern.status === 0 ? [] : parseWriteTreeConflicts(modern.stdout);
+    const hasConflicts = modern.status === 1 || conflicts.length > 0;
+    if (hasConflicts && !conflicts.length) conflicts.push('<merge-tree conflict>');
+    return {
+      ok: !hasConflicts,
+      has_conflicts: hasConflicts,
+      conflicts,
+      touched_files: touchedFiles,
+      base_ref: baseRef,
+      theirs_tree: theirsTree,
+      mode: 'write-tree',
+      changed: true,
+    };
+  }
+
+  const classic = git(resolvedSource, ['merge-tree', baseTree, oursTree, theirsTree], env, 30_000);
+  if (classic.status !== 0 && !classic.stdout) {
+    throw new Error(`git merge-tree failed: ${(classic.stderr || '').trim()}`);
+  }
+  const conflicts = parseClassicMergeTreeConflicts(classic.stdout);
+  return {
+    ok: conflicts.length === 0,
+    has_conflicts: conflicts.length > 0,
+    conflicts,
+    touched_files: touchedFiles,
+    base_ref: baseRef,
+    theirs_tree: theirsTree,
+    mode: 'classic',
+    changed: true,
+  };
+}
+
 export function discardShareWorktree(worktreePath, sourceCwd, {
   runHooks = true,
   allowActive = false,
+  fast = false,
   sessionsDir,
   env = process.env,
 } = /** @type {Record<string, any>} */ ({})) {
@@ -829,13 +999,37 @@ export function discardShareWorktree(worktreePath, sourceCwd, {
   }
 
   const teardown = runHooks ? runWorktreeTeardownHooks(repoRoot, target, basename(target), { env }) : null;
-  let removed = git(repoRoot, ['worktree', 'remove', '--force', target], env, 60_000).status === 0;
-  if (!removed && lstatSync(target, { throwIfNoEntry: false })) {
-    rmSync(target, { recursive: true, force: true });
-    pruneWorktreeMetadata(repoRoot, env);
-    removed = !lstatSync(target, { throwIfNoEntry: false });
-  } else if (removed) {
-    pruneWorktreeMetadata(repoRoot, env);
+  let removed = false;
+  let discardedPath = null;
+  if (fast) {
+    // O(1) same-filesystem rename into <worktreesRoot>/.discarded/ so large repos return immediately.
+    const discardedRoot = join(root, '.discarded');
+    const stDiscarded = lstatSync(discardedRoot, { throwIfNoEntry: false });
+    if (!stDiscarded || (!stDiscarded.isSymbolicLink() && stDiscarded.isDirectory())) {
+      mkdirSync(discardedRoot, { recursive: true });
+      const stagedPath = join(discardedRoot, `${basename(target)}-${Date.now()}-${randomUUID().slice(0, 6)}`);
+      try {
+        renameSync(target, stagedPath);
+        discardedPath = stagedPath;
+        pruneWorktreeMetadata(repoRoot, env);
+        removed = !lstatSync(target, { throwIfNoEntry: false });
+        // Non-blocking async cleanup so server event loops never stall; stranded entries are swept by prune/doctor.
+        const timer = setTimeout(() => {
+          rmAsync(stagedPath, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }).catch(() => {});
+        }, 10);
+        timer.unref?.();
+      } catch { /* fall through to standard removal */ }
+    }
+  }
+  if (!removed) {
+    removed = git(repoRoot, ['worktree', 'remove', '--force', target], env, 60_000).status === 0;
+    if (!removed && lstatSync(target, { throwIfNoEntry: false })) {
+      rmSync(target, { recursive: true, force: true });
+      pruneWorktreeMetadata(repoRoot, env);
+      removed = !lstatSync(target, { throwIfNoEntry: false });
+    } else if (removed) {
+      pruneWorktreeMetadata(repoRoot, env);
+    }
   }
   const updatedSessions = removed ? syncPrunedWorktreeSessions(repoRoot, target, resolvedSessionsDir) : [];
   return {
@@ -844,8 +1038,36 @@ export function discardShareWorktree(worktreePath, sourceCwd, {
     worktree: target,
     source_repo: repoRoot,
     updated_sessions: updatedSessions,
+    ...(discardedPath ? { staged_discard_path: discardedPath } : {}),
     ...(teardown?.source ? { teardown } : {}),
   };
+}
+
+export function sweepDiscardedWorktrees(env = process.env, { maxAgeMs = 0, nowMs = Date.now(), dryRun = false } = /** @type {Record<string, any>} */ ({})) {
+  const discardedRoot = join(worktreesRoot(env), '.discarded');
+  const summary = { scanned: 0, removed: 0, errors: 0 };
+  const stRoot = lstatSync(discardedRoot, { throwIfNoEntry: false });
+  if (!stRoot || stRoot.isSymbolicLink() || !stRoot.isDirectory()) return summary;
+  let entries;
+  try { entries = readdirSync(discardedRoot, { withFileTypes: true }); } catch { return summary; }
+  for (const entry of entries) {
+    const full = join(discardedRoot, entry.name);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink()) continue;
+    summary.scanned++;
+    if (maxAgeMs > 0 && (nowMs - st.mtimeMs) < maxAgeMs) continue;
+    if (dryRun) {
+      summary.removed++;
+      continue;
+    }
+    try {
+      rmSync(full, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+      summary.removed++;
+    } catch {
+      summary.errors++;
+    }
+  }
+  return summary;
 }
 
 export function pruneWorktreeMetadata(cwd, env = process.env) {
@@ -872,7 +1094,7 @@ export function pruneShareWorktrees(sourceRepo, { activePaths = new Set(), maxAg
   const kept = [];
   const nowMs = Date.now();
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || entry.name === 'branches' || entry.name === '.discarded') continue;
     const candidate = resolvePath(join(root, entry.name));
     try {
       assertShareWorktree(repoRoot, candidate, env);
@@ -911,7 +1133,7 @@ export function pruneAllShareWorktrees({
   const byRepo = new Map();
   const broken = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name === 'branches') continue;
+    if (!entry.isDirectory() || entry.name === 'branches' || entry.name === '.discarded') continue;
     const candidate = resolvePath(join(root, entry.name));
     let repoRoot = null;
     try {
@@ -956,7 +1178,8 @@ export function pruneAllShareWorktrees({
     }
     if (pruneWorktreeMetadata(repo, env)) metadataPruned = true;
   }
-  return { removed, kept, broken, repos: [...byRepo.keys()], metadata_pruned: metadataPruned };
+  const discardedSwept = sweepDiscardedWorktrees(env, { maxAgeMs });
+  return { removed, kept, broken, repos: [...byRepo.keys()], metadata_pruned: metadataPruned, discarded_swept: discardedSwept.removed };
 }
 
 export { pruneShareWorktrees as pruneWorktrees };
